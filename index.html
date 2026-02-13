@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Monitor de Configuración de Máquinas Virtuales</title>
+    <link rel="stylesheet" href="styles.css?v=13">
+</head>
+<body>
+    <div class="app-container">
+        <!-- Header compacto -->
+        <header class="app-header">
+            <div class="header-content">
+                <h1>Monitor KVM/VM</h1>
+                <div class="header-info">
+                    <button class="header-btn" onclick="showOpenVPNPanel()" title="Administración WireGuard">🔐 WireGuard</button>
+                    <button class="header-btn" onclick="showAppsPanel()" title="Apps">📦 Apps</button>
+                    <span class="status-badge active">Sistema Activo</span>
+                    <span class="timestamp" id="currentTime"></span>
+                </div>
+            </div>
+        </header>
+
+        <!-- Layout principal: Sidebar + Content -->
+        <div class="main-layout">
+            <!-- Sidebar izquierdo -->
+            <aside class="sidebar" id="sidebar">
+                <div class="sidebar-section">
+                    <div class="sidebar-title">Navegación</div>
+                    <div class="breadcrumb" id="breadcrumb">
+                        <span class="breadcrumb-item active" onclick="goToLayer(0)">KVM Hosts</span>
+                    </div>
+                </div>
+                
+                <!-- Lista de items según la capa actual -->
+                <div class="sidebar-content" id="sidebarContent">
+                    <!-- Se genera dinámicamente -->
+                </div>
+            </aside>
+
+            <!-- Área de contenido principal -->
+            <main class="main-content" id="mainContent">
+                <!-- Capa 0: KVM Hosts -->
+                <div class="content-panel active" id="layer0">
+                    <div class="panel-header">
+                        <h2>Máquinas KVM Físicas</h2>
+                    </div>
+                    <div class="panel-body" id="kvmContent">
+                        <!-- Contenido dinámico -->
+                    </div>
+                </div>
+
+                <!-- Capa 1: VMs -->
+                <div class="content-panel hidden" id="layer1">
+                    <div class="panel-header">
+                        <button class="back-button" onclick="goBackToLayer(0)">← Volver</button>
+                        <h2 id="layer1Title">Máquinas Virtuales</h2>
+                    </div>
+                    <div class="panel-body" id="vmContent">
+                        <!-- Contenido dinámico con múltiples columnas -->
+                    </div>
+                </div>
+
+                <!-- Capa 2-4: Configuraciones (mantener compatibilidad) -->
+                <div class="content-panel hidden" id="layer2">
+                    <div class="panel-header">
+                        <button class="back-button" onclick="goBackToLayer(1)">← Volver</button>
+                        <h2 id="layer2Title">Configuraciones</h2>
+                    </div>
+                    <div class="panel-body" id="configContent">
+                        <!-- Contenido dinámico -->
+                    </div>
+                </div>
+
+                <div class="content-panel hidden" id="layer3">
+                    <div class="panel-header">
+                        <button class="back-button" onclick="goBackToLayer(2)">← Volver</button>
+                        <h2 id="layer3Title">Sub-configuraciones</h2>
+                    </div>
+                    <div class="panel-body" id="subConfigContent">
+                        <!-- Contenido dinámico -->
+                    </div>
+                </div>
+
+                <div class="content-panel hidden" id="layer4">
+                    <div class="panel-header">
+                        <button class="back-button" onclick="goBackToLayer(3)">← Volver</button>
+                        <h2 id="layer4Title">Detalles</h2>
+                    </div>
+                    <div class="panel-body" id="detailContent">
+                        <!-- Contenido dinámico -->
+                    </div>
+                </div>
+
+                <!-- Capa WireGuard -->
+                <div class="content-panel hidden" id="openvpnPanel">
+                    <div class="panel-header">
+                        <div style="display: flex; align-items: center; gap: 12px;">
+                            <button class="back-button" onclick="goToLayer(0)">← Volver</button>
+                            <h2>🔐 Administración WireGuard</h2>
+                            <button class="refresh-btn" onclick="loadOpenVPNServers()" title="Actualizar">🔄</button>
+                        </div>
+                    </div>
+                    <div class="panel-body" id="openvpnContent">
+                        <!-- Contenido dinámico -->
+                    </div>
+                </div>
+
+                <!-- Capa Apps -->
+                <div class="content-panel hidden" id="appsPanel">
+                    <div class="panel-header">
+                        <div style="display: flex; align-items: center; gap: 12px;">
+                            <button class="back-button" onclick="goToLayer(0)">← Volver</button>
+                            <h2>📦 Apps</h2>
+                            <button class="refresh-btn" onclick="loadAppsData()" title="Actualizar">🔄</button>
+                        </div>
+                    </div>
+                    <div class="panel-body" id="appsContent">
+                        <!-- Contenido dinámico -->
+                    </div>
+                </div>
+            </main>
+        </div>
+    </div>
+
+    <!-- Loading overlay -->
+    <div class="loading-overlay" id="loadingOverlay">
+        <div class="spinner"></div>
+        <div class="loading-text">Procesando...</div>
+    </div>
+
+    <!-- Modal para información de KVM -->
+    <div class="modal-overlay" id="kvmInfoModal" onclick="closeKVMInfoModal(event)">
+        <div class="modal-content" onclick="event.stopPropagation()">
+            <div class="modal-header">
+                <h3 id="modalKVMTitle">Información de KVM</h3>
+                <button class="modal-close" onclick="closeKVMInfoModal()">&times;</button>
+            </div>
+            <div class="modal-body" id="modalKVMBody">
+                <!-- Contenido dinámico -->
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal para almacenamiento -->
+    <div class="modal-overlay" id="storageModal" onclick="closeStorageModal(event)">
+        <div class="modal-content modal-large" onclick="event.stopPropagation()">
+            <div class="modal-header">
+                <h3 id="storageModalTitle">Almacenamiento</h3>
+                <button class="modal-close" onclick="closeStorageModal()">&times;</button>
+            </div>
+            <div class="modal-body" id="storageModalBody">
+                <!-- Contenido dinámico -->
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal para red -->
+    <div class="modal-overlay" id="networkModal" onclick="closeNetworkModal(event)">
+        <div class="modal-content modal-large" onclick="event.stopPropagation()">
+            <div class="modal-header">
+                <h3 id="networkModalTitle">Red</h3>
+                <button class="modal-close" onclick="closeNetworkModal()">&times;</button>
+            </div>
+            <div class="modal-body" id="networkModalBody">
+                <!-- Contenido dinámico -->
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal para información y control de VM -->
+    <div class="modal-overlay" id="vmInfoControlModal" onclick="closeVMInfoControlModal(event)">
+        <div class="modal-content modal-large" onclick="event.stopPropagation()">
+            <div class="modal-header">
+                <h3 id="vmInfoControlModalTitle">Información y control</h3>
+                <button class="modal-close" onclick="closeVMInfoControlModal()">&times;</button>
+            </div>
+            <div class="modal-body" id="vmInfoControlModalBody">
+                <!-- Contenido dinámico -->
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal para procesos y servicios -->
+    <div class="modal-overlay" id="vmProcessModal" onclick="closeVMProcessModal(event)">
+        <div class="modal-content modal-large" onclick="event.stopPropagation()">
+            <div class="modal-header">
+                <h3 id="vmProcessModalTitle">Procesos y servicios</h3>
+                <button class="modal-close" onclick="closeVMProcessModal()">&times;</button>
+            </div>
+            <div class="modal-body" id="vmProcessModalBody">
+                <!-- Contenido dinámico -->
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal para despliegue -->
+    <div class="modal-overlay" id="vmDeployModal" onclick="closeDeployModal(event)">
+        <div class="modal-content modal-large" onclick="event.stopPropagation()">
+            <div class="modal-header">
+                <h3 id="vmDeployModalTitle">Despliegue</h3>
+                <button class="modal-close" onclick="closeDeployModal()">&times;</button>
+            </div>
+            <div class="modal-body" id="vmDeployModalBody">
+                <!-- Contenido dinámico -->
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal para DevOps -->
+    <div class="modal-overlay" id="vmDevOpsModal" onclick="closeDevOpsModal(event)">
+        <div class="modal-content modal-large" onclick="event.stopPropagation()">
+            <div class="modal-header">
+                <h3 id="vmDevOpsModalTitle">DevOps</h3>
+                <button class="modal-close" onclick="closeDevOpsModal()">&times;</button>
+            </div>
+            <div class="modal-body" id="vmDevOpsModalBody">
+                <!-- Contenido dinámico -->
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal para logs de Docker -->
+    <div class="modal-overlay" id="dockerLogsModal" onclick="closeDockerLogsModal(event)">
+        <div class="modal-content modal-large" onclick="event.stopPropagation()">
+            <div class="modal-header">
+                <h3 id="dockerLogsModalTitle">Logs</h3>
+                <button class="modal-close" onclick="closeDockerLogsModal()">&times;</button>
+            </div>
+            <div class="modal-body" id="dockerLogsModalBody">
+                <!-- Contenido dinámico -->
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal para alertas de VM -->
+    <div class="modal-overlay" id="vmAlertsModal" onclick="closeVMAlertsModal(event)">
+        <div class="modal-content" onclick="event.stopPropagation()">
+            <div class="modal-header">
+                <h3 id="vmAlertsModalTitle">Alertas</h3>
+                <button class="modal-close" onclick="closeVMAlertsModal()">&times;</button>
+            </div>
+            <div class="modal-body" id="vmAlertsModalBody">
+                <!-- Contenido dinámico -->
+            </div>
+        </div>
+    </div>
+
+    <script src="app.js?v=13"></script>
+</body>
+</html>

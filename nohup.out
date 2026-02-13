@@ -1,0 +1,87 @@
+Servidor VM Monitor corriendo en http://0.0.0.0:8080
+Accesible desde: http://localhost:8080 o http://192.168.1.137:8080
+[2026-02-10T18:56:22.587Z] POST /api/domains -> pathname: /api/domains
+[2026-02-10T18:56:22.599Z] POST /api/domains/apply -> pathname: /api/domains/apply
+[WARN] ssh -i '/home/vmadmin/ssh-key-2025-04-13-3.pem' -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=8 ubuntu@129.151.110.209 "sudo -n caddy validate --config '/etc/caddy/Caddyfile'": {"level":"info","ts":1770749784.0838072,"msg":"using provided configuration","config_file":"/etc/caddy/Caddyfile","config_adapter":""}
+{"level":"warn","ts":1770749784.0848756,"msg":"Caddyfile input is not formatted; run the 'caddy fmt' command to fix inconsistencies","adapter":"caddyfile","file":"/etc/caddy/Caddyfile","line":2}
+{"level":"info","ts":1770749784.0851514,"logger":"http","msg":"server is listening only on the HTTPS port but has no TLS connection policies; adding one to enable TLS","server_name":"srv0","https_port":443}
+{"level":"info","ts":1770749784.0851712,"logger":"http","msg":"enabling automatic HTTP->HTTPS redirects","server_name":"srv0"}
+{"level":"info","ts":1770749784.085226,"logger":"tls.cache.maintenance","msg":"started background certificate maintenance","cache":"0xc000250310"}
+{"level":"info","ts":1770749784.0859427,"logger":"tls.cache.maintenance","msg":"stopped background certificate maintenance","cache":"0xc000250310"}
+
+[2026-02-10T18:56:24.522Z] GET /api/domains -> pathname: /api/domains
+[2026-02-10T18:56:24.556Z] POST /api/domains/delete -> pathname: /api/domains/delete
+[2026-02-10T18:58:36.643Z] GET / -> pathname: /
+[2026-02-10T18:58:36.692Z] GET /styles.css?v=37 -> pathname: /styles.css
+[2026-02-10T18:58:36.698Z] GET /app.js?v=37 -> pathname: /app.js
+[2026-02-10T18:58:36.891Z] GET /api/kvms -> pathname: /api/kvms
+[2026-02-10T18:58:46.272Z] GET /styles.css?v=37 -> pathname: /styles.css
+[ERROR] virsh hostname 2>/dev/null || hostname: Command failed: virsh hostname 2>/dev/null || hostname
+
+Error obteniendo información del sistema: Error: Command failed: virsh hostname 2>/dev/null || hostname
+
+    at execCommand (/home/vmadmin/vm-monitor-wg/server.js:50:31)
+    at async Promise.all (index 0)
+    at async getSystemInfo (/home/vmadmin/vm-monitor-wg/server.js:3010:61)
+    at async Server.<anonymous> (/home/vmadmin/vm-monitor-wg/server.js:4820:32) {
+  stderr: '',
+  stdout: ''
+}
+[ERROR] virsh nodeinfo 2>/dev/null || true: Command failed: virsh nodeinfo 2>/dev/null || true
+
+[2026-02-10T18:58:46.934Z] GET /api/vms -> pathname: /api/vms
+[ERROR] virsh list --all: error: failed to connect to the hypervisor
+error: Failed to connect socket to '/run/user/1000/libvirt/libvirt-sock': No such file or directory
+Error obteniendo lista de VMs: Error: error: failed to connect to the hypervisor
+error: Failed to connect socket to '/run/user/1000/libvirt/libvirt-sock': No such file or directory
+    at execCommand (/home/vmadmin/vm-monitor-wg/server.js:50:31)
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+    at async getVMList (/home/vmadmin/vm-monitor-wg/server.js:3055:24)
+    at async Server.<anonymous> (/home/vmadmin/vm-monitor-wg/server.js:4845:28) {
+  stderr: 'error: failed to connect to the hypervisor\n' +
+    "error: Failed to connect socket to '/run/user/1000/libvirt/libvirt-sock': No such file or directory",
+  stdout: ''
+}
+[2026-02-10T18:59:40.031Z] GET /api/vms -> pathname: /api/vms
+[2026-02-10T18:59:40.032Z] GET /api/kvms -> pathname: /api/kvms
+[ERROR] virsh list --all: error: failed to connect to the hypervisor
+error: Failed to connect socket to '/run/user/1000/libvirt/libvirt-sock': No such file or directory
+Error obteniendo lista de VMs: Error: error: failed to connect to the hypervisor
+error: Failed to connect socket to '/run/user/1000/libvirt/libvirt-sock': No such file or directory
+    at execCommand (/home/vmadmin/vm-monitor-wg/server.js:50:31)
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+    at async getVMList (/home/vmadmin/vm-monitor-wg/server.js:3055:24)
+    at async Server.<anonymous> (/home/vmadmin/vm-monitor-wg/server.js:4845:28) {
+  stderr: 'error: failed to connect to the hypervisor\n' +
+    "error: Failed to connect socket to '/run/user/1000/libvirt/libvirt-sock': No such file or directory",
+  stdout: ''
+}
+[ERROR] virsh hostname 2>/dev/null || hostname: Command failed: virsh hostname 2>/dev/null || hostname
+
+Error obteniendo información del sistema: Error: Command failed: virsh hostname 2>/dev/null || hostname
+
+    at execCommand (/home/vmadmin/vm-monitor-wg/server.js:50:31)
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+    at async Promise.all (index 0)
+    at async getSystemInfo (/home/vmadmin/vm-monitor-wg/server.js:3010:61)
+    at async Server.<anonymous> (/home/vmadmin/vm-monitor-wg/server.js:4820:32) {
+  stderr: '',
+  stdout: ''
+}
+[ERROR] virsh nodeinfo 2>/dev/null || true: Command failed: virsh nodeinfo 2>/dev/null || true
+
+[ERROR] virsh version 2>/dev/null | head -1 | awk '{print $3}' || true: Command failed: virsh version 2>/dev/null | head -1 | awk '{print $3}' || true
+
+[2026-02-10T19:02:15.498Z] GET /api/vms -> pathname: /api/vms
+[ERROR] virsh list --all: error: failed to connect to the hypervisor
+error: Failed to connect socket to '/run/user/1000/libvirt/libvirt-sock': No such file or directory
+Error obteniendo lista de VMs: Error: error: failed to connect to the hypervisor
+error: Failed to connect socket to '/run/user/1000/libvirt/libvirt-sock': No such file or directory
+    at execCommand (/home/vmadmin/vm-monitor-wg/server.js:50:31)
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+    at async getVMList (/home/vmadmin/vm-monitor-wg/server.js:3055:24)
+    at async Server.<anonymous> (/home/vmadmin/vm-monitor-wg/server.js:4845:28) {
+  stderr: 'error: failed to connect to the hypervisor\n' +
+    "error: Failed to connect socket to '/run/user/1000/libvirt/libvirt-sock': No such file or directory",
+  stdout: ''
+}
