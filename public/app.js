@@ -19,6 +19,7 @@ let currentVMStorageData = null;
 let currentVMNetworkData = null;
 let vmAlerts = {}; // Almacenar alertas por VM
 let openvpnUpdateInterval = null; // Intervalo para actualizar OpenVPN
+let wireguardExpandedClients = {}; // Expandir/contraer lista de clientes por red
 let vmProcessCredentials = {}; // Credenciales SSH por VM (solo en memoria)
 let vmProcessLastUpdate = {}; // Timestamp de última actualización
 let vmProcessCredentialStatus = {}; // Estado de credenciales (servidor/default)
@@ -30,6 +31,9 @@ let vmDeployOutput = {}; // Salidas de despliegue por VM
 let vmDeployHistory = {}; // Historial de despliegues por VM
 let vmHealthChecks = {}; // Health checks por VM
 let currentDevOpsVm = null;
+let vmCreateWireGuardNetworks = [];
+let vmCreateNasVolumes = [];
+let vmCreateSubmitting = false;
 
 let appsState = { apps: {}, favorites: [], categories: [], testPool: [] };
 let appsContainers = [];
@@ -51,19 +55,50 @@ const APPS_DEV_ACCESS_HIDE_PRESETS = [
     { id: 'local-config', label: 'config/local.*', value: 'config/local.*' }
 ];
 const DEMO_ROLE_STORAGE_KEY = 'demoRole';
-const DEMO_APPROVAL_STORAGE_KEY = 'demoApprovalRequests';
+const DEMO_PERMISSIONS_STORAGE_KEY = 'demoPermissions';
 const DEMO_APPROVAL_DRAFT_STORAGE_KEY = 'demoApprovalDrafts';
+const APPROVAL_SEEN_STORAGE_KEY = 'approvalSeenByUser';
 const DEMO_ROLE_ADMIN = 'admin';
 const DEMO_ROLE_WORKER = 'worker';
+const DEMO_MODULES = Object.freeze({
+    KVM: 'module:kvm',
+    WIREGUARD: 'module:wireguard',
+    APPS: 'module:apps',
+    APPS_BACKUP: 'module:apps-backup',
+    DOMAINS: 'module:domains',
+    OPENVPN: 'module:openvpn'
+});
+const DEMO_ALL_MODULES = Object.freeze(Object.values(DEMO_MODULES));
+const DEMO_DEFAULT_WORKER_MODULES = Object.freeze([
+    DEMO_MODULES.KVM,
+    DEMO_MODULES.APPS_BACKUP,
+    DEMO_MODULES.DOMAINS
+]);
 let appsDevBranches = [];
+let approvalRequestsCache = [];
 let appsDevAccessRepoCandidates = [];
-let appsBackupState = { apps: {}, deployments: {} };
+let appsBackupState = { apps: {}, deployments: {}, history: [] };
 let appsBackupMachines = [];
 let appsBackupContainers = [];
+let appsBackupRepoRefsCache = {};
+let appsBackupDeployUiState = {};
+const APPS_BACKUP_PROXY_DEFAULT = { scheme: 'http', host: '10.4.0.131', portMode: 'same', fixedPort: '', allowedPorts: [3000] };
 let appsBackupFilter = '';
 let appsBackupMenuOpen = {};
 let domainsState = { domains: [] };
 let domainsFilter = '';
+let sftpEtlState = { status: null, lastUpdated: 0, error: '' };
+let sftpEtlBackupBusy = false;
+let nasVolumeBrowserState = { volumeName: '', currentPath: '', parentPath: '' };
+const NAS_UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
+const SFTP_ETL_CONFIG = Object.freeze({
+    vmName: 'debian12-etl-volumes01',
+    hostId: 'debian12-etl-volumes01',
+    wireguardHost: '10.8.0.13',
+    lanHost: '192.168.122.121',
+    sftpPort: 2222,
+    sftpUsers: ['can', 'cas']
+});
 
 function renderIcon(name, extraClass = '') {
     const className = extraClass ? `icon ${extraClass}` : 'icon';
@@ -83,16 +118,140 @@ function setAppsLayout(isActive) {
     document.body.classList.toggle('apps-full', !!isActive);
 }
 
+function setWireGuardLayout(isActive) {
+    document.body.classList.toggle('wireguard-full', !!isActive);
+}
+
+function setNasLayout(isActive) {
+    document.body.classList.toggle('nas-full', !!isActive);
+}
+
 function getDemoRole() {
     const raw = (localStorage.getItem(DEMO_ROLE_STORAGE_KEY) || '').trim();
     return raw === DEMO_ROLE_ADMIN ? DEMO_ROLE_ADMIN : DEMO_ROLE_WORKER;
 }
 
+function normalizeDemoModulePermission(value) {
+    const normalized = String(value || '').trim().toLowerCase();
+    if (!normalized) return '';
+    const aliases = {
+        'module:kvm': DEMO_MODULES.KVM,
+        'kvm': DEMO_MODULES.KVM,
+        'kvm/vm': DEMO_MODULES.KVM,
+        'vm': DEMO_MODULES.KVM,
+        'module:wireguard': DEMO_MODULES.WIREGUARD,
+        'wireguard': DEMO_MODULES.WIREGUARD,
+        'wg': DEMO_MODULES.WIREGUARD,
+        'module:apps': DEMO_MODULES.APPS,
+        'apps': DEMO_MODULES.APPS,
+        'module:apps-backup': DEMO_MODULES.APPS_BACKUP,
+        'apps-backup': DEMO_MODULES.APPS_BACKUP,
+        'apps_backup': DEMO_MODULES.APPS_BACKUP,
+        'apps respaldo': DEMO_MODULES.APPS_BACKUP,
+        'apps(desarrollador)': DEMO_MODULES.APPS_BACKUP,
+        'backup': DEMO_MODULES.APPS_BACKUP,
+        'module:domains': DEMO_MODULES.DOMAINS,
+        'domains': DEMO_MODULES.DOMAINS,
+        'dominios': DEMO_MODULES.DOMAINS,
+        'module:openvpn': DEMO_MODULES.OPENVPN,
+        'openvpn': DEMO_MODULES.OPENVPN
+    };
+    if (aliases[normalized]) return aliases[normalized];
+    return DEMO_ALL_MODULES.includes(normalized) ? normalized : '';
+}
+
+function normalizeDemoModulePermissions(values) {
+    const raw = Array.isArray(values)
+        ? values
+        : (typeof values === 'string' ? values.split(',') : []);
+    const normalized = raw
+        .map(item => normalizeDemoModulePermission(item))
+        .filter(Boolean);
+    return Array.from(new Set(normalized));
+}
+
+function getDemoPermissionsRaw() {
+    try {
+        const stored = localStorage.getItem(DEMO_PERMISSIONS_STORAGE_KEY);
+        if (!stored) return null;
+        const parsed = JSON.parse(stored);
+        if (!Array.isArray(parsed)) return null;
+        return normalizeDemoModulePermissions(parsed);
+    } catch (error) {
+        return null;
+    }
+}
+
+function setDemoPermissions(permissions) {
+    const normalized = normalizeDemoModulePermissions(permissions || []);
+    localStorage.setItem(DEMO_PERMISSIONS_STORAGE_KEY, JSON.stringify(normalized));
+    return normalized;
+}
+
+function getEffectiveModulePermissions() {
+    if (isAdminRole()) {
+        return [...DEMO_ALL_MODULES];
+    }
+    const explicit = getDemoPermissionsRaw();
+    if (explicit !== null) {
+        return explicit;
+    }
+    return [...DEMO_DEFAULT_WORKER_MODULES];
+}
+
+function hasModuleAccess(requiredModules) {
+    if (isAdminRole()) return true;
+    const required = normalizeDemoModulePermissions(requiredModules);
+    if (!required.length) return true;
+    const granted = new Set(getEffectiveModulePermissions());
+    return required.some(item => granted.has(item));
+}
+
+function getFirstAllowedPanel() {
+    if (hasModuleAccess([DEMO_MODULES.KVM])) return 'kvm';
+    if (hasModuleAccess([DEMO_MODULES.WIREGUARD, DEMO_MODULES.OPENVPN])) return 'wireguard';
+    if (hasModuleAccess([DEMO_MODULES.APPS])) return 'apps';
+    if (hasModuleAccess([DEMO_MODULES.APPS_BACKUP])) return 'apps-backup';
+    if (hasModuleAccess([DEMO_MODULES.DOMAINS])) return 'domains';
+    return '';
+}
+
+function navigateToFirstAllowedPanel() {
+    const panel = getFirstAllowedPanel();
+    if (panel === 'kvm') {
+        showKvmPanel();
+        return;
+    }
+    if (panel === 'wireguard') {
+        showOpenVPNPanel();
+        return;
+    }
+    if (panel === 'apps') {
+        showAppsPanel();
+        return;
+    }
+    if (panel === 'apps-backup') {
+        showAppsBackupPanel();
+        return;
+    }
+    if (panel === 'domains') {
+        showDomainsPanel();
+        return;
+    }
+    showNotification('No tienes módulos habilitados para esta aplicación', 'warning');
+}
+
 function setDemoRole(role) {
     const nextRole = role === DEMO_ROLE_ADMIN ? DEMO_ROLE_ADMIN : DEMO_ROLE_WORKER;
     localStorage.setItem(DEMO_ROLE_STORAGE_KEY, nextRole);
+    if (nextRole === DEMO_ROLE_ADMIN) {
+        setDemoPermissions(DEMO_ALL_MODULES);
+    } else if (getDemoPermissionsRaw() === null) {
+        setDemoPermissions(DEMO_DEFAULT_WORKER_MODULES);
+    }
     updateRoleBadge();
     updateApprovalBadge();
+    refreshApprovalData({ notify: false }).catch(() => {});
     applyRoleRestrictions();
     closeRoleModal();
     showNotification(`Rol demo: ${nextRole === DEMO_ROLE_ADMIN ? 'Admin' : 'Trabajador'}`, 'success');
@@ -129,7 +288,7 @@ function isKvmPanelVisible() {
 }
 
 function isAdminPanelVisible() {
-    const panels = ['openvpnPanel', 'appsPanel', 'domainsPanel'];
+    const panels = ['openvpnPanel', 'appsPanel', 'sftpEtlPanel', 'domainsPanel'];
     return panels.some(id => {
         const el = document.getElementById(id);
         return el && !el.classList.contains('hidden');
@@ -137,7 +296,16 @@ function isAdminPanelVisible() {
 }
 
 function guardKvmAccess(options = {}) {
-    return true;
+    if (hasModuleAccess([DEMO_MODULES.KVM])) {
+        return true;
+    }
+    if (options.notify !== false) {
+        showNotification('No tienes acceso al módulo KVM/VM', 'warning');
+    }
+    if (options.redirect !== false) {
+        navigateToFirstAllowedPanel();
+    }
+    return false;
 }
 
 function guardAdminSection(sectionLabel) {
@@ -152,25 +320,58 @@ function guardAdminSection(sectionLabel) {
 
 function applyRoleRestrictions() {
     syncRoleClasses();
+    const canKvm = hasModuleAccess([DEMO_MODULES.KVM]);
+    const canWireGuard = hasModuleAccess([DEMO_MODULES.WIREGUARD, DEMO_MODULES.OPENVPN]);
+    const canApps = hasModuleAccess([DEMO_MODULES.APPS]);
+    const canDomains = hasModuleAccess([DEMO_MODULES.DOMAINS]);
+    const canAppsBackup = hasModuleAccess([DEMO_MODULES.APPS_BACKUP]);
+    const canSftpEtl = hasModuleAccess([DEMO_MODULES.APPS_BACKUP]);
     const kvmBtn = document.getElementById('kvmNavBtn');
     if (kvmBtn) {
-        kvmBtn.style.display = 'inline-flex';
+        kvmBtn.style.display = canKvm ? 'inline-flex' : 'none';
     }
     const openvpnBtn = document.getElementById('openvpnNavBtn');
     if (openvpnBtn) {
-        openvpnBtn.style.display = isAdminRole() ? 'inline-flex' : 'none';
+        openvpnBtn.style.display = canWireGuard ? 'inline-flex' : 'none';
     }
     const appsBtn = document.getElementById('appsNavBtn');
     if (appsBtn) {
-        appsBtn.style.display = isAdminRole() ? 'inline-flex' : 'none';
+        appsBtn.style.display = canApps ? 'inline-flex' : 'none';
     }
     const domainsBtn = document.getElementById('domainsNavBtn');
     if (domainsBtn) {
-        domainsBtn.style.display = 'inline-flex';
+        domainsBtn.style.display = canDomains ? 'inline-flex' : 'none';
     }
     const appsBackupBtn = document.getElementById('appsBackupNavBtn');
     if (appsBackupBtn) {
-        appsBackupBtn.style.display = 'inline-flex';
+        appsBackupBtn.style.display = canAppsBackup ? 'inline-flex' : 'none';
+    }
+    const sftpEtlBtn = document.getElementById('sftpEtlNavBtn');
+    if (sftpEtlBtn) {
+        sftpEtlBtn.style.display = canSftpEtl ? 'inline-flex' : 'none';
+    }
+    const openvpnPanel = document.getElementById('openvpnPanel');
+    if (openvpnPanel && !openvpnPanel.classList.contains('hidden') && !canWireGuard) {
+        navigateToFirstAllowedPanel();
+    }
+    const appsPanel = document.getElementById('appsPanel');
+    if (appsPanel && !appsPanel.classList.contains('hidden') && !canApps) {
+        navigateToFirstAllowedPanel();
+    }
+    const appsBackupPanel = document.getElementById('appsBackupPanel');
+    if (appsBackupPanel && !appsBackupPanel.classList.contains('hidden') && !canAppsBackup) {
+        navigateToFirstAllowedPanel();
+    }
+    const sftpEtlPanel = document.getElementById('sftpEtlPanel');
+    if (sftpEtlPanel && !sftpEtlPanel.classList.contains('hidden') && !canSftpEtl) {
+        navigateToFirstAllowedPanel();
+    }
+    const domainsPanel = document.getElementById('domainsPanel');
+    if (domainsPanel && !domainsPanel.classList.contains('hidden') && !canDomains) {
+        navigateToFirstAllowedPanel();
+    }
+    if (isKvmPanelVisible() && !canKvm) {
+        navigateToFirstAllowedPanel();
     }
 }
 
@@ -235,14 +436,7 @@ function normalizeApprovalRequest(item) {
 }
 
 function loadApprovalRequests() {
-    try {
-        const raw = localStorage.getItem(DEMO_APPROVAL_STORAGE_KEY);
-        const parsed = raw ? JSON.parse(raw) : [];
-        const items = Array.isArray(parsed) ? parsed : [];
-        return items.map(item => normalizeApprovalRequest(item));
-    } catch (error) {
-        return [];
-    }
+    return (approvalRequestsCache || []).map(item => normalizeApprovalRequest(item));
 }
 
 function loadApprovalDrafts() {
@@ -257,7 +451,9 @@ function loadApprovalDrafts() {
 }
 
 function saveApprovalRequests(requests) {
-    localStorage.setItem(DEMO_APPROVAL_STORAGE_KEY, JSON.stringify(requests || []));
+    approvalRequestsCache = Array.isArray(requests)
+        ? requests.map(item => normalizeApprovalRequest(item))
+        : [];
 }
 
 function saveApprovalDrafts(requests) {
@@ -275,7 +471,9 @@ function getPendingDrafts() {
 function updateApprovalBadge() {
     const btn = document.getElementById('approvalBtn');
     const countEl = document.getElementById('approvalCount');
-    const pending = isAdminRole() ? getPendingApprovals().length : getPendingDrafts().length;
+    const pending = isAdminRole()
+        ? getPendingApprovals().length
+        : (getPendingDrafts().length + getPendingApprovals().length);
     if (btn) {
         btn.style.display = 'inline-flex';
         const label = isAdminRole() ? 'Solicitudes' : 'Enviar solicitud';
@@ -287,6 +485,106 @@ function updateApprovalBadge() {
         countEl.textContent = String(pending);
         countEl.classList.toggle('is-visible', pending > 0);
     }
+}
+
+function getCurrentAuthUserEmail() {
+    try {
+        const raw = localStorage.getItem('vmMonitorSessionBasic');
+        if (!raw) return '';
+        const parsed = JSON.parse(raw);
+        return String(parsed?.user || '').trim().toLowerCase();
+    } catch (error) {
+        return '';
+    }
+}
+
+function loadApprovalSeenState() {
+    try {
+        const raw = localStorage.getItem(APPROVAL_SEEN_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : {};
+        return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (error) {
+        return {};
+    }
+}
+
+function saveApprovalSeenState(state) {
+    try {
+        localStorage.setItem(APPROVAL_SEEN_STORAGE_KEY, JSON.stringify(state || {}));
+    } catch (error) {
+        // noop
+    }
+}
+
+async function notifyApprovalStatusForWorker() {
+    if (isAdminRole()) return;
+    const userEmail = getCurrentAuthUserEmail();
+    if (!userEmail) return;
+    const seenState = loadApprovalSeenState();
+    const seen = new Set(Array.isArray(seenState[userEmail]) ? seenState[userEmail] : []);
+    const statuses = ['approved', 'rejected'];
+    const unseen = [];
+    for (const status of statuses) {
+        try {
+            const response = await fetch(`${API_BASE}/api/approvals?status=${encodeURIComponent(status)}`);
+            const data = await response.json();
+            if (!data.success) continue;
+            const items = Array.isArray(data.items) ? data.items : [];
+            items.forEach(item => {
+                const id = String(item?.id || '').trim();
+                if (!id) return;
+                const key = `${status}:${id}`;
+                if (!seen.has(key)) {
+                    unseen.push({ status, item });
+                    seen.add(key);
+                }
+            });
+        } catch (error) {
+            // noop
+        }
+    }
+    if (unseen.length) {
+        unseen
+            .sort((a, b) => new Date(a.item?.createdAt || 0).getTime() - new Date(b.item?.createdAt || 0).getTime())
+            .forEach(entry => {
+                const label = getApprovalLabel(entry.item?.action);
+                if (entry.status === 'approved') {
+                    showNotification(`${label} autorizada`, 'success');
+                } else {
+                    showNotification(`${label} rechazada`, 'warning');
+                }
+            });
+        seenState[userEmail] = Array.from(seen).slice(-500);
+        saveApprovalSeenState(seenState);
+    }
+}
+
+async function fetchApprovalRequestsFromServer(status = '') {
+    const query = status ? `?status=${encodeURIComponent(status)}` : '';
+    const response = await fetch(`${API_BASE}/api/approvals${query}`);
+    const data = await response.json();
+    if (!data.success) {
+        throw new Error(data.error || 'No se pudieron cargar solicitudes');
+    }
+    approvalRequestsCache = Array.isArray(data.items)
+        ? data.items.map(item => normalizeApprovalRequest(item))
+        : [];
+    return approvalRequestsCache;
+}
+
+async function refreshApprovalData(options = {}) {
+    const opts = options || {};
+    try {
+        await fetchApprovalRequestsFromServer('pending');
+    } catch (error) {
+        if (opts.notify !== false) {
+            showNotification(error.message || 'No se pudieron cargar solicitudes', 'error');
+        }
+    }
+    if (!isAdminRole()) {
+        await notifyApprovalStatusForWorker();
+    }
+    updateApprovalBadge();
 }
 
 function requestApproval(action, context = {}) {
@@ -316,18 +614,34 @@ async function executeApprovedRequest(request) {
     const context = request.context || {};
     if (request.action === 'deploy_test') {
         const vmName = context.vmName || '';
-        if (context.source === 'apps' && context.appId) {
-            const result = await appsDeployTestRequest(context.appId, vmName);
-            appsAppendOutput(`Despliegue test en ${result.vmName}: ${result.output || 'OK'}`, 'info');
-            showNotification(`Despliegue test en ${result.vmName} ejecutado`, 'success');
-            return true;
+        const label = vmName ? `Desplegando test en ${vmName}...` : 'Desplegando test...';
+        const overlay = document.getElementById('loadingOverlay');
+        const overlayWasActive = !!overlay && overlay.classList.contains('active');
+        if (!overlayWasActive) {
+            showLoadingOverlay(label);
         }
-        if (context.source === 'apps_backup') {
-            const backupAppId = context.backupAppId || context.appId || '';
-            const sourceAppId = context.sourceAppId || context.appId || '';
-            const result = await appsBackupDeployTestRequest(backupAppId, sourceAppId, context.repoUrl || '', vmName);
-            showNotification(`Despliegue test en ${result.vmName} ejecutado`, 'success');
-            return true;
+        try {
+            if (context.source === 'apps' && context.appId) {
+                const result = await appsDeployTestRequest(context.appId, vmName);
+                appsAppendOutput(`Despliegue test en ${result.vmName}: ${result.output || 'OK'}`, 'info');
+                showNotification(`Despliegue test en ${result.vmName} ejecutado`, 'success');
+                return true;
+            }
+            if (context.source === 'apps_backup') {
+                const backupAppId = context.backupAppId || context.appId || '';
+                const sourceAppId = context.sourceAppId || context.appId || '';
+                const result = await appsBackupDeployTestRequest(backupAppId, sourceAppId, context.repoUrl || '', vmName, context.ref || '', {
+                    profile: context.profile || '',
+                    targetContainer: context.targetContainer || '',
+                    targetPort: context.targetPort || 0
+                });
+                showNotification(`Despliegue test en ${result.vmName} ejecutado`, 'success');
+                return true;
+            }
+        } finally {
+            if (!overlayWasActive) {
+                hideLoadingOverlay();
+            }
         }
     }
     if (request.action === 'vm_resource') {
@@ -505,28 +819,30 @@ function clearDraftRequests() {
     renderApprovalPanel();
 }
 
-function sendApprovalBatch() {
+async function sendApprovalBatch() {
     const drafts = loadApprovalDrafts();
     if (!drafts.length) {
         showNotification('No hay solicitudes en lote', 'warning');
         return;
     }
-    const requests = loadApprovalRequests();
     const batchId = `batch-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    const now = new Date().toISOString();
-    drafts.forEach(item => {
-        requests.push({
-            ...item,
-            status: 'pending',
-            batchId,
-            createdAt: item.createdAt || now
+    try {
+        const response = await fetch(`${API_BASE}/api/approvals/batch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ requests: drafts, batchId })
         });
-    });
-    saveApprovalRequests(requests);
-    saveApprovalDrafts([]);
-    updateApprovalBadge();
-    renderApprovalPanel();
-    showNotification('Solicitud enviada al admin', 'success');
+        const data = await response.json();
+        if (!data.success) {
+            throw new Error(data.error || 'No se pudo enviar la solicitud');
+        }
+        saveApprovalDrafts([]);
+        await refreshApprovalData({ notify: false });
+        renderApprovalPanel();
+        showNotification('Solicitud enviada al admin', 'success');
+    } catch (error) {
+        showNotification(error.message || 'No se pudo enviar la solicitud', 'error');
+    }
 }
 
 function getSelectedApprovalIds() {
@@ -544,13 +860,13 @@ async function approveSelectedRequests() {
     await approveRequestsByIds(ids);
 }
 
-function rejectSelectedRequests() {
+async function rejectSelectedRequests() {
     const ids = getSelectedApprovalIds();
     if (!ids.length) {
         showNotification('Selecciona al menos una solicitud', 'warning');
         return;
     }
-    rejectRequestsByIds(ids);
+    await rejectRequestsByIds(ids);
 }
 
 async function approveRequestsByIds(ids) {
@@ -580,18 +896,43 @@ async function approveRequestsByIds(ids) {
         showNotification('No hay solicitudes válidas para aprobar', 'warning');
         return;
     }
-    saveApprovalRequests(updatedRequests);
-    updateApprovalBadge();
-    renderApprovalPanel();
+    try {
+        const response = await fetch(`${API_BASE}/api/approvals/approve`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ids })
+        });
+        const data = await response.json();
+        if (!data.success) {
+            throw new Error(data.error || 'No se pudo aprobar solicitudes');
+        }
+        const idSetApproved = new Set(ids.map(id => String(id)));
+        approvalRequestsCache = updatedRequests.filter(item => !(idSetApproved.has(String(item.id || '')) && item.status === 'approved'));
+        updateApprovalBadge();
+        renderApprovalPanel();
+    } catch (error) {
+        showNotification(error.message || 'No se pudo aprobar solicitudes', 'error');
+        return;
+    }
     let failures = 0;
-    for (const request of toExecute) {
-        try {
-            const executed = await executeApprovedRequest(request);
-            if (!executed) {
+    const shouldShowOverlay = toExecute.some(item => item.action === 'deploy_test');
+    if (shouldShowOverlay) {
+        showLoadingOverlay('Autorizando despliegue...');
+    }
+    try {
+        for (const request of toExecute) {
+            try {
+                const executed = await executeApprovedRequest(request);
+                if (!executed) {
+                    failures += 1;
+                }
+            } catch (error) {
                 failures += 1;
             }
-        } catch (error) {
-            failures += 1;
+        }
+    } finally {
+        if (shouldShowOverlay) {
+            hideLoadingOverlay();
         }
     }
     if (failures) {
@@ -601,18 +942,25 @@ async function approveRequestsByIds(ids) {
     }
 }
 
-function rejectRequestsByIds(ids) {
-    const requests = loadApprovalRequests();
-    const idSet = new Set(ids);
-    const now = new Date().toISOString();
-    const updatedRequests = requests.map(item => {
-        if (!idSet.has(item.id)) return item;
-        return { ...item, status: 'rejected', rejectedAt: now };
-    });
-    saveApprovalRequests(updatedRequests);
-    updateApprovalBadge();
-    renderApprovalPanel();
-    showNotification('Solicitudes rechazadas', 'success');
+async function rejectRequestsByIds(ids) {
+    try {
+        const response = await fetch(`${API_BASE}/api/approvals/reject`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ids })
+        });
+        const data = await response.json();
+        if (!data.success) {
+            throw new Error(data.error || 'No se pudo rechazar solicitudes');
+        }
+        const idSet = new Set(ids.map(id => String(id)));
+        approvalRequestsCache = loadApprovalRequests().filter(item => !idSet.has(String(item.id || '')));
+        updateApprovalBadge();
+        renderApprovalPanel();
+        showNotification('Solicitudes rechazadas', 'success');
+    } catch (error) {
+        showNotification(error.message || 'No se pudo rechazar solicitudes', 'error');
+    }
 }
 
 function renderApprovalPanel() {
@@ -620,11 +968,39 @@ function renderApprovalPanel() {
     if (!container) return;
     if (!isAdminRole()) {
         const drafts = getPendingDrafts();
-        if (!drafts.length) {
+        const pendingServer = getPendingApprovals();
+        if (!drafts.length && !pendingServer.length) {
             container.innerHTML = '<div class="card-description">No hay solicitudes en lote.</div>';
             return;
         }
         container.innerHTML = `
+            ${pendingServer.length ? `
+                <div class="approval-toolbar">
+                    <div class="approval-toolbar-title">Solicitudes enviadas (pendiente admin)</div>
+                </div>
+                <div class="approval-list" style="margin-bottom:12px;">
+                    ${pendingServer.map(item => {
+                        const title = getApprovalLabel(item.action);
+                        const meta = formatApprovalContext(item.context);
+                        const created = item.createdAt ? new Date(item.createdAt).toLocaleString('es-ES') : '';
+                        const requestedValue = getApprovalRequestedValue(item);
+                        const requestedMinutes = getApprovalRequestedMinutes(item);
+                        const requestedLabel = requestedValue
+                            ? `Solicitado: ${formatApprovalValue(requestedValue)}`
+                            : (requestedMinutes ? `Solicitado: ${requestedMinutes} min` : '');
+                        return `
+                            <div class="approval-item">
+                                <div class="approval-item-header">
+                                    <div class="approval-item-title">${title}</div>
+                                </div>
+                                ${meta ? `<div class="approval-item-meta">${appsEscapeHtml(meta)}</div>` : ''}
+                                ${requestedLabel ? `<div class="approval-item-meta">${appsEscapeHtml(requestedLabel)}</div>` : ''}
+                                ${created ? `<div class="approval-item-meta">Enviado: ${created}</div>` : ''}
+                            </div>
+                        `;
+                    }).join('')}
+                </div>
+            ` : ''}
             <div class="approval-toolbar">
                 <div class="approval-toolbar-title">Solicitud en lote</div>
                 <div class="approval-toolbar-actions">
@@ -744,7 +1120,8 @@ async function approveRequest(requestId) {
     await approveRequestsByIds([requestId]);
 }
 
-function openApprovalPanel() {
+async function openApprovalPanel() {
+    await refreshApprovalData({ notify: false });
     renderApprovalPanel();
     const panel = document.getElementById('approvalPanel');
     if (panel) {
@@ -793,19 +1170,38 @@ let wgDemoLastPid = null;
 let wgDemoSelectedContainer = '';
 
 // Inicialización
-document.addEventListener('DOMContentLoaded', async () => {
+async function initializeVmMonitorApp() {
     updateTimestamp();
     setInterval(updateTimestamp, 1000);
     updateRoleBadge();
-    updateApprovalBadge();
+    await refreshApprovalData({ notify: false });
+    setInterval(() => {
+        refreshApprovalData({ notify: false }).catch(() => {});
+    }, 15000);
     await loadRealData();
-    if (isAdminRole()) {
+    const initialPanel = getFirstAllowedPanel();
+    if (initialPanel === 'kvm') {
         renderLayer0();
-    } else {
+    } else if (initialPanel === 'wireguard') {
+        showOpenVPNPanel();
+    } else if (initialPanel === 'apps') {
+        showAppsPanel();
+    } else if (initialPanel === 'apps-backup') {
         showAppsBackupPanel();
+    } else if (initialPanel === 'domains') {
+        showDomainsPanel();
+    } else {
+        document.querySelectorAll('.content-panel').forEach(panel => panel.classList.add('hidden'));
+        showNotification('No tienes módulos habilitados para esta aplicación', 'warning');
     }
     applyRoleRestrictions();
-});
+}
+
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initializeVmMonitorApp);
+} else {
+    initializeVmMonitorApp();
+}
 
 // Cargar datos reales del servidor
 async function loadRealData() {
@@ -875,6 +1271,8 @@ function goToLayer(layer) {
     currentLayer = layer;
     setAppsBackupLayout(false);
     setAppsLayout(false);
+    setWireGuardLayout(false);
+    setNasLayout(false);
     
     // Limpiar intervalos de OpenVPN si se cambia de panel
     if (openvpnUpdateInterval) {
@@ -914,7 +1312,7 @@ function updateBreadcrumb() {
     }
     if (currentLayer >= 1 && currentKVM) {
         html += `<span class="breadcrumb-separator">/</span>`;
-        html += `<span class="breadcrumb-item ${currentLayer === 1 ? 'active' : ''}" onclick="goToLayer(1)">VMs</span>`;
+        html += `<span class="breadcrumb-item ${currentLayer === 1 ? 'active' : ''}" onclick="goBackToLayer(1)">VMs</span>`;
     }
     if (currentLayer >= 2 && currentVM) {
         html += `<span class="breadcrumb-separator">/</span>`;
@@ -1065,8 +1463,9 @@ async function renderVMsForKVM(kvmId) {
     if (!contentArea) return;
     
     const vms = (appData.vms && appData.vms[kvmId]) ? appData.vms[kvmId] : [];
+    const canCreateVm = isAdminRole();
     
-    if (vms.length === 0) {
+    if (vms.length === 0 && !canCreateVm) {
         contentArea.innerHTML = '<div class="card-description">No hay máquinas virtuales disponibles para este KVM</div>';
         return;
     }
@@ -1095,11 +1494,476 @@ async function renderVMsForKVM(kvmId) {
                         <span>CPU: ${vm.cpu || 'N/A'}</span>
                         <span>RAM: ${vm.ram || 'N/A'}</span>
                     </div>
+                    ${vm.wireguardNetwork ? `
+                        <div class="card-meta">
+                            <span>WireGuard: ${vm.wireguardNetwork}</span>
+                            <span>${(vm.wireguardAllowedIPs || []).join(', ') || 'Pendiente'}</span>
+                        </div>
+                    ` : ''}
+                    ${((Array.isArray(vm.nasVolumes) && vm.nasVolumes.length) || vm.nasVolume) ? `
+                        <div class="card-meta">
+                            <span>NAS: ${Array.isArray(vm.nasVolumes) && vm.nasVolumes.length ? vm.nasVolumes.join(', ') : vm.nasVolume}</span>
+                            <span>${vm.nasMountHint || vm.nasVirtiofsTag || 'adjunto'}</span>
+                        </div>
+                    ` : ''}
                 </div>
             `).join('')}
+            ${canCreateVm ? `
+                <div class="card vm-create-card" onclick="openCreateVmModal('${kvmId}')">
+                    <div class="vm-create-card-content">
+                        <div class="vm-create-card-icon">${renderIcon('plus', 'icon-xl')}</div>
+                        <div class="vm-create-card-title">Crear VM Debian</div>
+                        <div class="vm-create-card-subtitle">Nombre, recursos y red WireGuard obligatoria</div>
+                    </div>
+                </div>
+            ` : ''}
         </div>
     `;
     
+}
+
+async function loadCreateVmWireGuardNetworks() {
+    const response = await fetch(`${API_BASE}/api/openvpn/servers`);
+    if (!response.ok) {
+        throw new Error(`No se pudieron cargar redes WireGuard (${response.status})`);
+    }
+    const data = await response.json();
+    if (!data.success) {
+        throw new Error(data.error || 'No se pudieron cargar redes WireGuard');
+    }
+    vmCreateWireGuardNetworks = (data.servers || [])
+        .map(item => ({
+            name: String(item?.name || '').trim(),
+            cidr: String(item?.server || item?.ipAddress || '').trim()
+        }))
+        .filter(item => item.name);
+    return vmCreateWireGuardNetworks;
+}
+
+async function loadCreateVmNasVolumes() {
+    const response = await fetch(`${API_BASE}/api/nas/volumes`);
+    if (!response.ok) {
+        throw new Error(`No se pudieron cargar volúmenes NAS (${response.status})`);
+    }
+    const data = await response.json();
+    if (!data.success) {
+        throw new Error(data.error || 'No se pudieron cargar volúmenes NAS');
+    }
+    vmCreateNasVolumes = Array.isArray(data.volumes)
+        ? data.volumes.map(item => ({
+            name: String(item?.name || '').trim(),
+            mountPoint: String(item?.mountPoint || '').trim(),
+            hostPath: String(item?.hostPath || '').trim(),
+            requestedSizeGB: Number(item?.requestedSizeGB || 0) || 0
+        })).filter(item => item.name)
+        : [];
+    return vmCreateNasVolumes;
+}
+
+function renderCreateVmModalBody(kvmId) {
+    const modalBody = document.getElementById('createVmModalBody');
+    if (!modalBody) return;
+    const hasNetworks = vmCreateWireGuardNetworks.length > 0;
+    const compatibleNasVolumes = vmCreateNasVolumes.filter(item => item.hostPath && !item.hostPath.startsWith('/var/lib/docker/'));
+    const hasNasVolumes = compatibleNasVolumes.length > 0;
+    const networkOptions = vmCreateWireGuardNetworks
+        .map(network => `<option value="${network.name}">${network.name}${network.cidr ? ` (${network.cidr})` : ''}</option>`)
+        .join('');
+    const nasOptions = compatibleNasVolumes
+        .map(volume => `<option value="${appsEscapeHtml(volume.name)}">${appsEscapeHtml(volume.name)}${volume.hostPath ? ` (${appsEscapeHtml(volume.hostPath)})` : ''}</option>`)
+        .join('');
+
+    modalBody.innerHTML = `
+        <div class="form-group">
+            <label for="createVmName">Nombre de VM</label>
+            <input id="createVmName" type="text" placeholder="debian12-mi-vm" autocomplete="off">
+            <small style="color: var(--text-secondary);">Solo letras, números, punto, guion o guion bajo.</small>
+        </div>
+        <div class="create-vm-form-grid">
+            <div class="form-group">
+                <label for="createVmCpu">vCPU</label>
+                <input id="createVmCpu" type="number" min="1" max="32" value="2">
+            </div>
+            <div class="form-group">
+                <label for="createVmRam">RAM (MB)</label>
+                <input id="createVmRam" type="number" min="1024" max="131072" value="4096">
+            </div>
+            <div class="form-group">
+                <label for="createVmDisk">Disco (GB)</label>
+                <input id="createVmDisk" type="number" min="20" max="2048" value="40">
+            </div>
+        </div>
+        <div class="form-group">
+            <label for="createVmWireGuardNetwork">Red WireGuard (obligatorio)</label>
+            <select id="createVmWireGuardNetwork">
+                <option value="">Seleccionar red...</option>
+                ${networkOptions}
+            </select>
+            ${!hasNetworks ? '<small style="color: var(--danger-color);">No hay redes WireGuard disponibles. Crea una red primero.</small>' : ''}
+        </div>
+        <div class="form-group">
+            <label for="createVmNasVolume">Volumen NAS externo (opcional, tipo pendrive compartido)</label>
+            <select id="createVmNasVolume">
+                <option value="">Seleccionar volumen...</option>
+                ${nasOptions}
+            </select>
+            ${!hasNasVolumes ? '<small style="color: var(--text-secondary);">No hay volúmenes NAS compatibles disponibles ahora. La VM igual se puede crear.</small>' : ''}
+            ${(vmCreateNasVolumes.length > compatibleNasVolumes.length) ? '<small style="color: var(--text-secondary);">Algunos volúmenes internos de Docker fueron ocultados porque no sirven como almacenamiento NAS para VMs.</small>' : ''}
+        </div>
+        <div class="form-group">
+            <label for="createVmSshUser">Usuario SSH (detalle obligatorio)</label>
+            <input id="createVmSshUser" type="text" placeholder="vmadmin" autocomplete="off" value="vmadmin">
+        </div>
+        <div class="create-vm-form-grid">
+            <div class="form-group">
+                <label for="createVmSshPassword">Contraseña SSH</label>
+                <input id="createVmSshPassword" type="password" placeholder="Contraseña de la VM" autocomplete="new-password">
+            </div>
+            <div class="form-group">
+                <label for="createVmSshSudoPassword">Contraseña sudo (opcional)</label>
+                <input id="createVmSshSudoPassword" type="password" placeholder="Si vacío, usa la SSH" autocomplete="new-password">
+            </div>
+        </div>
+        <small style="color: var(--text-secondary); margin-top: -8px; display: block;">Se guardarán para esta VM y se mostrarán en el detalle al finalizar.</small>
+        <input id="createVmKvmId" type="hidden" value="${kvmId}">
+        <div class="form-actions">
+            <button type="button" class="control-btn btn-secondary" onclick="closeCreateVmModal()">Cancelar</button>
+            <button type="button" class="control-btn btn-primary" id="createVmSubmitBtn" onclick="submitCreateVm()" ${hasNetworks ? '' : 'disabled'}>
+                Crear VM
+            </button>
+        </div>
+    `;
+}
+
+async function openCreateVmModal(kvmId) {
+    if (!isAdminRole()) {
+        showNotification('Solo admin puede crear máquinas virtuales', 'warning');
+        return;
+    }
+    const modal = document.getElementById('createVmModal');
+    if (!modal) return;
+    try {
+        showLoadingOverlay('Cargando redes y volúmenes...');
+        await Promise.all([loadCreateVmWireGuardNetworks(), loadCreateVmNasVolumes()]);
+        renderCreateVmModalBody(kvmId);
+        modal.classList.add('active');
+    } catch (error) {
+        showNotification(error.message || 'No se pudo abrir el formulario de creación', 'error');
+    } finally {
+        hideLoadingOverlay();
+    }
+}
+
+function closeCreateVmModal(event) {
+    if (event && event.target && event.target.id !== 'createVmModal') return;
+    const modal = document.getElementById('createVmModal');
+    if (!modal) return;
+    modal.classList.remove('active');
+}
+
+function showCreateVmResultModal(result = {}) {
+    const modalId = 'createVmResultModal';
+    const oldModal = document.getElementById(modalId);
+    if (oldModal) oldModal.remove();
+
+    const vm = result?.vm || {};
+    const wireguard = result?.wireguard || result?.assignment || {};
+    const nas = result?.nas || {};
+    const warning = String(result?.warning || '').trim();
+    const credentials = result?.credentials || null;
+    const wgHostFromAllowedIps = Array.isArray(wireguard?.wireguardAllowedIPs)
+        ? wireguard.wireguardAllowedIPs
+            .map(item => String(item || '').split('/')[0].trim())
+            .find(item => /^\d{1,3}(\.\d{1,3}){3}$/.test(item))
+        : '';
+    const vmDetectedIp = (vm?.ip && vm.ip !== 'N/A') ? String(vm.ip) : '';
+    const safeVmName = appsEscapeHtml(vm?.name || 'N/A');
+    const safeVmId = appsEscapeHtml(vm?.id || 'N/A');
+    const safeVmIp = appsEscapeHtml(vmDetectedIp || 'N/A');
+    const safeVmStatus = appsEscapeHtml(vm?.status || 'N/A');
+    const safeWgName = appsEscapeHtml(wireguard?.wireguardNetwork || 'N/A');
+    const safeWgIps = appsEscapeHtml((wireguard?.wireguardAllowedIPs || []).join(', ') || 'N/A');
+    const safeNasVolume = appsEscapeHtml(nas?.volumeName || vm?.nasVolume || 'N/A');
+    const safeNasTag = appsEscapeHtml(nas?.virtiofsTag || vm?.nasVirtiofsTag || 'N/A');
+    const safeNasMountHint = appsEscapeHtml(nas?.mountHint || vm?.nasMountHint || 'N/A');
+
+    const hasCreds = !!(credentials?.user && credentials?.password);
+    const credUser = hasCreds ? String(credentials.user) : '';
+    const credPassword = hasCreds ? String(credentials.password || '') : '';
+    const credSudo = hasCreds ? String(credentials.sudoPassword || credentials.password || '') : '';
+    const credHost = hasCreds ? String(credentials.ip || wgHostFromAllowedIps || vmDetectedIp || '') : '';
+
+    const unique = String(Date.now());
+    const userInputId = `createVmCredUser_${unique}`;
+    const passInputId = `createVmCredPass_${unique}`;
+    const sudoInputId = `createVmCredSudo_${unique}`;
+    const hostInputId = `createVmCredHost_${unique}`;
+
+    const modalHtml = `
+        <div class="modal-overlay" id="${modalId}" onclick="closeCreateVmResultModal(event)">
+            <div class="modal-content modal-large" onclick="event.stopPropagation()">
+                <div class="modal-header">
+                    <h3>VM creada: ${safeVmName}</h3>
+                    <button class="modal-close" onclick="closeCreateVmResultModal()">&times;</button>
+                </div>
+                <div class="modal-body">
+                    ${warning ? `<div class="sftp-alert sftp-alert-warning" style="margin-bottom:12px;">${appsEscapeHtml(warning)}</div>` : ''}
+                    <div class="modal-info-section vm-create-result-grid">
+                        <div class="modal-info-item">
+                            <span class="modal-info-label">ID</span>
+                            <span class="modal-info-value">${safeVmId}</span>
+                        </div>
+                        <div class="modal-info-item">
+                            <span class="modal-info-label">Estado</span>
+                            <span class="modal-info-value">${safeVmStatus}</span>
+                        </div>
+                        <div class="modal-info-item">
+                            <span class="modal-info-label">IP detectada</span>
+                            <span class="modal-info-value">${safeVmIp}</span>
+                        </div>
+                        <div class="modal-info-item">
+                            <span class="modal-info-label">WireGuard</span>
+                            <span class="modal-info-value">${safeWgName}</span>
+                        </div>
+                        <div class="modal-info-item">
+                            <span class="modal-info-label">Host SSH (WireGuard)</span>
+                            <span class="modal-info-value">${appsEscapeHtml(wgHostFromAllowedIps || 'N/A')}</span>
+                        </div>
+                        <div class="modal-info-item">
+                            <span class="modal-info-label">Allowed IPs</span>
+                            <span class="modal-info-value">${safeWgIps}</span>
+                        </div>
+                        <div class="modal-info-item">
+                            <span class="modal-info-label">Volumen NAS</span>
+                            <span class="modal-info-value">${safeNasVolume}</span>
+                        </div>
+                        <div class="modal-info-item">
+                            <span class="modal-info-label">Tag NAS en VM</span>
+                            <span class="modal-info-value">${safeNasTag}</span>
+                        </div>
+                        <div class="modal-info-item">
+                            <span class="modal-info-label">Mount sugerido</span>
+                            <span class="modal-info-value">${safeNasMountHint}</span>
+                        </div>
+                    </div>
+                    ${hasCreds ? `
+                        <h4 style="margin: 18px 0 10px 0;">Credenciales SSH guardadas</h4>
+                        <div class="vm-create-credential-row">
+                            <input id="${hostInputId}" type="text" readonly value="${appsEscapeHtml(credHost)}" placeholder="IP WireGuard pendiente">
+                            <button class="control-btn btn-secondary" type="button" onclick="appsCopyFromInput('${hostInputId}')">Copiar host</button>
+                        </div>
+                        <div class="vm-create-credential-row">
+                            <input id="${userInputId}" type="text" readonly value="${appsEscapeHtml(credUser)}">
+                            <button class="control-btn btn-secondary" type="button" onclick="appsCopyFromInput('${userInputId}')">Copiar usuario</button>
+                        </div>
+                        <div class="vm-create-credential-row">
+                            <input id="${passInputId}" type="text" readonly value="${appsEscapeHtml(credPassword)}">
+                            <button class="control-btn btn-secondary" type="button" onclick="appsCopyFromInput('${passInputId}')">Copiar contraseña</button>
+                        </div>
+                        <div class="vm-create-credential-row">
+                            <input id="${sudoInputId}" type="text" readonly value="${appsEscapeHtml(credSudo)}">
+                            <button class="control-btn btn-secondary" type="button" onclick="appsCopyFromInput('${sudoInputId}')">Copiar sudo</button>
+                        </div>
+                    ` : `
+                        <div class="card-description" style="margin-top: 16px;">No se guardaron credenciales SSH para esta VM.</div>
+                    `}
+                    <div class="form-actions">
+                        <button type="button" class="control-btn btn-primary" onclick="closeCreateVmResultModal()">Cerrar</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    `;
+    document.body.insertAdjacentHTML('beforeend', modalHtml);
+    const modal = document.getElementById(modalId);
+    if (modal) modal.classList.add('active');
+}
+
+function closeCreateVmResultModal(event) {
+    if (event && event.target !== event.currentTarget) return;
+    const modal = document.getElementById('createVmResultModal');
+    if (modal) modal.remove();
+}
+
+async function startVmCreateTask(payload) {
+    const response = await fetch(`${API_BASE}/api/vms/create-task`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {})
+    });
+    const data = await response.json();
+    if (!response.ok || !data.success || !data.taskId) {
+        throw new Error(data.error || `No se pudo iniciar creación de VM (${response.status})`);
+    }
+    return String(data.taskId);
+}
+
+async function fetchVmCreateTask(taskId) {
+    const response = await fetch(`${API_BASE}/api/vms/create-task/${encodeURIComponent(taskId)}`);
+    const data = await response.json();
+    if (!response.ok || !data.success || !data.task) {
+        throw new Error(data.error || `No se pudo consultar tarea (${response.status})`);
+    }
+    return data.task;
+}
+
+async function waitForVmCreateTask(taskId, vmName) {
+    const startedAt = Date.now();
+    const timeoutMs = 35 * 60 * 1000;
+    while ((Date.now() - startedAt) < timeoutMs) {
+        const task = await fetchVmCreateTask(taskId);
+        const progress = Number(task.progress || 0);
+        const step = String(task.step || 'Procesando').trim();
+        const detail = String(task.detail || '').trim();
+        showLoadingOverlay(
+            `Creando VM ${vmName}: ${step}${detail ? ` · ${detail}` : ''}`,
+            progress
+        );
+        if (task.status === 'success') {
+            return task.result || {};
+        }
+        if (task.status === 'error') {
+            throw new Error(task.error || detail || 'Error durante creación de VM');
+        }
+        await new Promise(resolve => setTimeout(resolve, 1800));
+    }
+    throw new Error('Timeout esperando creación de VM');
+}
+
+async function submitCreateVm() {
+    if (vmCreateSubmitting) return;
+    const nameInput = document.getElementById('createVmName');
+    const cpuInput = document.getElementById('createVmCpu');
+    const ramInput = document.getElementById('createVmRam');
+    const diskInput = document.getElementById('createVmDisk');
+    const wgInput = document.getElementById('createVmWireGuardNetwork');
+    const nasVolumeInput = document.getElementById('createVmNasVolume');
+    const kvmInput = document.getElementById('createVmKvmId');
+    const sshUserInput = document.getElementById('createVmSshUser');
+    const sshPasswordInput = document.getElementById('createVmSshPassword');
+    const sshSudoPasswordInput = document.getElementById('createVmSshSudoPassword');
+    const submitBtn = document.getElementById('createVmSubmitBtn');
+
+    const vmName = String(nameInput?.value || '').trim();
+    const vcpus = parseInt(cpuInput?.value || '', 10);
+    const ramMB = parseInt(ramInput?.value || '', 10);
+    const diskGB = parseInt(diskInput?.value || '', 10);
+    const wireguardNetwork = String(wgInput?.value || '').trim();
+    const nasVolume = String(nasVolumeInput?.value || '').trim();
+    const kvmId = String(kvmInput?.value || currentKVM || '').trim();
+    const sshUser = String(sshUserInput?.value || '').trim();
+    const sshPassword = String(sshPasswordInput?.value || '');
+    const sshSudoPassword = String(sshSudoPasswordInput?.value || '').trim();
+
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{1,62}$/.test(vmName)) {
+        showNotification('Nombre de VM inválido', 'warning');
+        return;
+    }
+    if (!Number.isInteger(vcpus) || vcpus < 1 || vcpus > 32) {
+        showNotification('vCPU debe estar entre 1 y 32', 'warning');
+        return;
+    }
+    if (!Number.isInteger(ramMB) || ramMB < 1024 || ramMB > 131072) {
+        showNotification('RAM inválida (1024 - 131072 MB)', 'warning');
+        return;
+    }
+    if (!Number.isInteger(diskGB) || diskGB < 20 || diskGB > 2048) {
+        showNotification('Disco inválido (20 - 2048 GB)', 'warning');
+        return;
+    }
+    if (!wireguardNetwork) {
+        showNotification('Debes seleccionar una red WireGuard', 'warning');
+        return;
+    }
+    if (!/^[a-zA-Z0-9._-]+$/.test(sshUser)) {
+        showNotification('Usuario SSH inválido', 'warning');
+        return;
+    }
+    if (!sshPassword) {
+        showNotification('Debes ingresar contraseña SSH para mostrar el detalle', 'warning');
+        return;
+    }
+
+    vmCreateSubmitting = true;
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+        showLoadingOverlay(`Creando VM ${vmName}: preparando tarea...`, 1);
+        const createPayload = {
+            vmName,
+            vcpus,
+            ramMB,
+            diskGB,
+            kvmId,
+            wireguardNetwork,
+            nasVolume,
+            sshUser,
+            sshPassword,
+            sshSudoPassword
+        };
+        const taskId = await startVmCreateTask(createPayload);
+        const taskResult = await waitForVmCreateTask(taskId, vmName);
+        const data = taskResult;
+        let resultPayload = taskResult;
+        if (!resultPayload.credentials && data?.vm?.name) {
+            try {
+                const credsRes = await fetch(`${API_BASE}/api/vm/${encodeURIComponent(data.vm.name)}/ssh-credentials`);
+                const credsData = await credsRes.json();
+                const normalizedCreds = (credsRes.ok && credsData?.success && credsData?.hasCredentials && credsData?.user)
+                    ? {
+                        user: String(credsData.user),
+                        password: sshPassword,
+                        sudoPassword: sshSudoPassword || sshPassword,
+                        ip: String(credsData.ip || '')
+                    }
+                    : null;
+                if (normalizedCreds) {
+                    resultPayload = { ...resultPayload, credentials: normalizedCreds };
+                }
+            } catch (credError) {
+                // Si falla la lectura de credenciales guardadas, se usa respaldo del formulario.
+            }
+        }
+        if (!resultPayload.credentials) {
+            const wgFallbackIp = Array.isArray(data?.wireguard?.wireguardAllowedIPs)
+                ? data.wireguard.wireguardAllowedIPs
+                    .map(item => String(item || '').split('/')[0].trim())
+                    .find(item => /^\d{1,3}(\.\d{1,3}){3}$/.test(item))
+                : '';
+            resultPayload = {
+                ...resultPayload,
+                credentials: {
+                    user: sshUser,
+                    password: sshPassword,
+                    sudoPassword: sshSudoPassword || sshPassword,
+                    ip: wgFallbackIp || ((data?.vm?.ip && data.vm.ip !== 'N/A') ? data.vm.ip : '')
+                }
+            };
+        }
+
+        if (data.bootstrapPending) {
+            showNotification(data.warning || `VM ${vmName} creada, bootstrap de red pendiente`, 'warning');
+        } else {
+            showNotification(
+                nasVolume
+                    ? `VM ${vmName} creada, agregada a ${wireguardNetwork} y con NAS externo ${nasVolume}`
+                    : `VM ${vmName} creada y agregada a ${wireguardNetwork}`,
+                'success'
+            );
+        }
+        closeCreateVmModal();
+        showCreateVmResultModal(resultPayload);
+        await loadRealData();
+        if (currentKVM) {
+            await renderVMsForKVM(currentKVM);
+        }
+        renderSidebar();
+    } catch (error) {
+        showNotification(error.message || 'No se pudo crear la VM', 'error');
+    } finally {
+        vmCreateSubmitting = false;
+        if (submitBtn) submitBtn.disabled = false;
+        hideLoadingOverlay();
+    }
 }
 
 // Ir a Capa 1: Máquinas Virtuales (compatibilidad)
@@ -3216,11 +4080,26 @@ async function configureVmResourceRequest(vmName, resource, value, unit = '') {
 }
 
 // Mostrar/ocultar loading overlay
-function showLoadingOverlay(message) {
+function showLoadingOverlay(message, progressPercent = null) {
     const overlay = document.getElementById('loadingOverlay');
+    if (!overlay) return;
     const text = overlay.querySelector('.loading-text');
+    const fill = overlay.querySelector('.loading-bar-fill');
     if (overlay) {
         if (text && message) text.textContent = message;
+        if (fill) {
+            const numericProgress = Number(progressPercent);
+            if (Number.isFinite(numericProgress)) {
+                const clamped = Math.max(0, Math.min(100, Math.round(numericProgress)));
+                fill.style.animation = 'none';
+                fill.style.transform = 'translateX(0)';
+                fill.style.width = `${clamped}%`;
+            } else {
+                fill.style.width = '';
+                fill.style.transform = '';
+                fill.style.animation = '';
+            }
+        }
         overlay.classList.add('active');
     }
 }
@@ -3228,6 +4107,12 @@ function showLoadingOverlay(message) {
 function hideLoadingOverlay() {
     const overlay = document.getElementById('loadingOverlay');
     if (overlay) {
+        const fill = overlay.querySelector('.loading-bar-fill');
+        if (fill) {
+            fill.style.width = '';
+            fill.style.transform = '';
+            fill.style.animation = '';
+        }
         overlay.classList.remove('active');
     }
 }
@@ -3270,14 +4155,24 @@ function goBackToLayer(layerNumber) {
         renderLayer0();
     } else if (layerNumber === 1) {
         if (currentKVM) {
+            currentVM = null;
             goToLayer(1);
             renderVMsForKVM(currentKVM);
+            renderSidebar();
         } else {
             renderLayer0();
         }
     } else {
         goToLayer(layerNumber);
     }
+}
+
+function goBackFromVmHeader() {
+    if (currentKVM && currentVM) {
+        goBackToLayer(1);
+        return;
+    }
+    goBackToLayer(0);
 }
 
 // Cargar discos del sistema físico
@@ -3513,7 +4408,9 @@ function closeKVMInfoModal(event) {
 
 // Mostrar panel de OpenVPN
 function showOpenVPNPanel() {
-    if (!guardAdminSection('WireGuard')) {
+    if (!hasModuleAccess([DEMO_MODULES.WIREGUARD, DEMO_MODULES.OPENVPN])) {
+        showNotification('No tienes acceso al módulo WireGuard/OpenVPN', 'warning');
+        navigateToFirstAllowedPanel();
         return;
     }
     // Limpiar intervalos de otras secciones
@@ -3523,6 +4420,8 @@ function showOpenVPNPanel() {
     }
     setAppsBackupLayout(false);
     setAppsLayout(false);
+    setWireGuardLayout(true);
+    setNasLayout(false);
     
     // Ocultar todos los paneles
     document.querySelectorAll('.content-panel').forEach(panel => {
@@ -4031,17 +4930,9 @@ async function loadOpenVPNServers() {
 function renderOpenVPNServers(servers) {
     const contentArea = document.getElementById('openvpnContent');
     if (!contentArea) return;
-    
-    const demoPanel = document.getElementById('wg-devops-demo-panel');
-    const serversContainer = document.getElementById('wg-servers-list');
     const serversHtml = renderWireGuardServersHtml(servers);
-    if (demoPanel && serversContainer) {
-        serversContainer.innerHTML = serversHtml;
-        return;
-    }
 
     contentArea.innerHTML = `
-        ${renderWireGuardDevOpsDemo()}
         <div id="wg-servers-list">
             ${serversHtml}
         </div>
@@ -4125,6 +5016,8 @@ function renderOpenVPNServerCard(server) {
         const i = Math.floor(Math.log(bytes) / Math.log(k));
         return (bytes / Math.pow(k, i)).toFixed(2) + ' ' + sizes[i];
     };
+    const expanded = !!wireguardExpandedClients[server.name];
+    const visibleClients = expanded ? (server.clients || []) : (server.clients || []).slice(0, 3);
     
         return `
         <div class="openvpn-card">
@@ -4179,7 +5072,7 @@ function renderOpenVPNServerCard(server) {
                             <strong>${totalClients}</strong> cliente${totalClients > 1 ? 's' : ''} configurado${totalClients > 1 ? 's' : ''}
                         </div>
                         <div class="openvpn-peers-list-preview">
-                            ${server.clients.slice(0, 3).map(client => {
+                            ${visibleClients.map(client => {
                                 const isConnected = client.isConnected;
                                 return `
                                 <div class="openvpn-peer-preview" style="border-left: 3px solid ${isConnected ? 'var(--success-color)' : 'var(--text-secondary)'};">
@@ -4189,6 +5082,7 @@ function renderOpenVPNServerCard(server) {
                                         ${isConnected ? renderStatusDot('ok', 'status-dot-xs') : ''}
                                     </div>
                                     <div style="display: flex; gap: 4px;">
+                                        <button class="peer-download-btn" onclick="showWireGuardInviteModal('${server.name}', ${JSON.stringify(server).replace(/"/g, '&quot;')}, ${JSON.stringify(client).replace(/"/g, '&quot;')})" title="Generar URL temporal">${renderIcon('link', 'icon-sm')}</button>
                                         <button class="peer-download-btn" onclick="showDownloadPeerConfigModal('${server.name}', ${JSON.stringify(server).replace(/"/g, '&quot;')}, ${JSON.stringify(client).replace(/"/g, '&quot;')})" title="Descargar configuración">${renderIcon('download', 'icon-sm')}</button>
                                         <button class="peer-edit-btn" onclick="showEditClientModal('${server.name}', '${client.name.replace(/'/g, "\\'")}', ${JSON.stringify(client).replace(/"/g, '&quot;')})" title="Editar cliente">${renderIcon('edit', 'icon-sm')}</button>
                                         <button class="peer-remove-btn" onclick="removeOpenVPNClient('${server.name}', '${(client.publicKey || client.name).replace(/'/g, "\\'")}')" title="Eliminar dispositivo">${renderIcon('trash', 'icon-sm')}</button>
@@ -4196,7 +5090,13 @@ function renderOpenVPNServerCard(server) {
                                 </div>
                             `;
                             }).join('')}
-                            ${totalClients > 3 ? `<div class="openvpn-peer-more">+${totalClients - 3} más</div>` : ''}
+                            ${totalClients > 3 ? `
+                                <div class="openvpn-peer-more">
+                                    <button class="openvpn-peer-toggle-btn" onclick="toggleWireGuardClients('${server.name.replace(/'/g, "\\'")}')">
+                                        ${expanded ? 'Mostrar menos' : `+${totalClients - 3} más`}
+                                    </button>
+                                </div>
+                            ` : ''}
                         </div>
                     ` : `
                         <div class="openvpn-no-peers">
@@ -4228,6 +5128,12 @@ function renderOpenVPNServerCard(server) {
                 </div>
             </div>
         `;
+}
+
+function toggleWireGuardClients(serverName) {
+    if (!serverName) return;
+    wireguardExpandedClients[serverName] = !wireguardExpandedClients[serverName];
+    loadOpenVPNServers();
 }
 
 // Controlar red WireGuard (up/down)
@@ -4359,6 +5265,7 @@ function renderOpenVPNDetailsModal(server) {
                     ${isConnected ? '<span class="card-badge badge-success" style="font-size: 10px; padding: 2px 6px;">Conectado</span>' : '<span class="card-badge badge-secondary" style="font-size: 10px; padding: 2px 6px;">Desconectado</span>'}
                 </div>
                 <div style="display: flex; gap: 4px;">
+                    <button class="peer-download-btn" onclick="showWireGuardInviteModal('${iface.name}', ${JSON.stringify(iface).replace(/"/g, '&quot;')}, ${JSON.stringify(peer).replace(/"/g, '&quot;')})" title="Generar URL temporal">${renderIcon('link', 'icon-sm')}</button>
                     <button class="peer-download-btn" onclick="showDownloadPeerConfigModal('${iface.name}', ${JSON.stringify(iface).replace(/"/g, '&quot;')}, ${JSON.stringify(peer).replace(/"/g, '&quot;')})" title="Descargar configuración del cliente">${renderIcon('download', 'icon-sm')}</button>
                     <button class="peer-edit-btn" onclick="showEditPeerModal('${iface.name}', '${peer.publicKey.replace(/'/g, "\\'")}', ${JSON.stringify(peer).replace(/"/g, '&quot;')})" title="Editar dispositivo">${renderIcon('edit', 'icon-sm')}</button>
                     <button class="peer-remove-btn" onclick="removeOpenVPNClient('${iface.name}', '${peer.publicKey.replace(/'/g, "\\'")}')" title="Eliminar dispositivo">${renderIcon('trash', 'icon-sm')}</button>
@@ -4993,6 +5900,160 @@ async function deleteOpenVPNServer(serverName) {
     }
 }
 
+// Mostrar modal para generar URL temporal de onboarding WireGuard
+function showWireGuardInviteModal(interfaceName, ifaceData, peerData) {
+    const modal = document.getElementById('wireguardInviteModal');
+    if (!modal) {
+        const modalHtml = `
+            <div class="modal-overlay" id="wireguardInviteModal" onclick="closeWireGuardInviteModal(event)">
+                <div class="modal-content modal-large" onclick="event.stopPropagation()">
+                    <div class="modal-header">
+                        <h3 id="wireguardInviteModalTitle">URL temporal WireGuard</h3>
+                        <button class="modal-close" onclick="closeWireGuardInviteModal()">&times;</button>
+                    </div>
+                    <div class="modal-body">
+                        <form id="wireguardInviteForm" onsubmit="createWireGuardInviteSubmit(event)">
+                            <input type="hidden" id="wgInviteInterfaceName" name="interfaceName">
+                            <input type="hidden" id="wgInvitePeerPublicKey" name="peerPublicKey">
+                            <div class="form-group">
+                                <label>Dispositivo:</label>
+                                <input type="text" id="wgInvitePeerLabel" readonly>
+                            </div>
+                            <div class="form-group">
+                                <label>Endpoint del servidor:</label>
+                                <input type="text" id="wgInviteServerEndpoint" name="serverEndpoint" placeholder="vpn.fitschile.cl:51820">
+                                <small style="color: var(--text-secondary);">Se usa dentro del archivo .conf para conexión del cliente.</small>
+                            </div>
+                            <div class="form-group">
+                                <label>AllowedIPs del cliente:</label>
+                                <input type="text" id="wgInviteAllowedIPs" name="allowedIPs" value="">
+                            </div>
+                            <div class="form-row" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+                                <div class="form-group">
+                                    <label>Expira en (horas):</label>
+                                    <input type="number" id="wgInviteTtlHours" name="ttlHours" min="1" max="168" value="24">
+                                </div>
+                                <div class="form-group">
+                                    <label>Descargas máximas:</label>
+                                    <input type="number" id="wgInviteMaxDownloads" name="maxDownloads" min="1" max="10" value="1">
+                                </div>
+                            </div>
+                            <div class="form-actions">
+                                <button type="button" class="control-btn btn-secondary" onclick="closeWireGuardInviteModal()">Cancelar</button>
+                                <button type="submit" class="control-btn btn-success">${renderIcon('link', 'icon-sm')} Generar URL</button>
+                            </div>
+                        </form>
+                        <div id="wireguardInviteResult" style="margin-top:16px;"></div>
+                    </div>
+                </div>
+            </div>
+        `;
+        document.body.insertAdjacentHTML('beforeend', modalHtml);
+    }
+
+    const peerName = peerData?.name || (peerData?.publicKey ? peerData.publicKey.slice(0, 12) : 'peer');
+    const defaultListenPortRaw = Number(ifaceData?.listenPort || ifaceData?.port || 0);
+    const defaultListenPort = defaultListenPortRaw > 0 ? defaultListenPortRaw : 51821;
+    const browserHost = String(window?.location?.hostname || '').trim();
+    const fallbackEndpoint = browserHost ? `${browserHost}:${defaultListenPort}` : '';
+    let endpointValue = String(ifaceData?.serverEndpoint || fallbackEndpoint || '').trim();
+    if (endpointValue) {
+        const endpointMatch = endpointValue.match(/^(.+):(\d+)$/);
+        if (endpointMatch) {
+            endpointValue = `${endpointMatch[1]}:${defaultListenPort}`;
+        } else if (defaultListenPort) {
+            endpointValue = `${endpointValue}:${defaultListenPort}`;
+        }
+    }
+    const peerPublicKey = peerData?.publicKey || '';
+    const allowed = String(ifaceData?.networkCidr || ifaceData?.server || '10.8.0.0/24').trim() || '10.8.0.0/24';
+
+    document.getElementById('wireguardInviteModalTitle').textContent = `URL temporal - ${interfaceName}`;
+    document.getElementById('wgInviteInterfaceName').value = interfaceName;
+    document.getElementById('wgInvitePeerPublicKey').value = peerPublicKey;
+    document.getElementById('wgInvitePeerLabel').value = peerName;
+    document.getElementById('wgInviteServerEndpoint').value = endpointValue;
+    document.getElementById('wgInviteAllowedIPs').value = allowed;
+    document.getElementById('wgInviteTtlHours').value = 24;
+    document.getElementById('wgInviteMaxDownloads').value = 1;
+    document.getElementById('wireguardInviteResult').innerHTML = '';
+    document.getElementById('wireguardInviteModal').classList.add('active');
+}
+
+function closeWireGuardInviteModal(event) {
+    if (event && event.target !== event.currentTarget) {
+        return;
+    }
+    const modal = document.getElementById('wireguardInviteModal');
+    if (modal) {
+        modal.classList.remove('active');
+    }
+}
+
+async function createWireGuardInviteSubmit(event) {
+    event.preventDefault();
+    const form = event.target;
+    const formData = new FormData(form);
+    const interfaceName = String(formData.get('interfaceName') || '').trim();
+    const peerPublicKey = String(formData.get('peerPublicKey') || '').trim();
+    const serverEndpoint = String(formData.get('serverEndpoint') || '').trim();
+    const allowedIPs = String(formData.get('allowedIPs') || '').trim() || '0.0.0.0/0';
+    const ttlHours = parseInt(formData.get('ttlHours'), 10) || 24;
+    const maxDownloads = parseInt(formData.get('maxDownloads'), 10) || 1;
+    if (!interfaceName || !peerPublicKey) {
+        showNotification('Debe seleccionar un peer válido', 'error');
+        return;
+    }
+    try {
+        showLoadingOverlay('Generando URL temporal...');
+        const response = await fetch(`${API_BASE}/api/wireguard/interface/${encodeURIComponent(interfaceName)}/invite`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                peerPublicKey,
+                serverEndpoint,
+                allowedIPs,
+                ttlHours,
+                maxDownloads
+            })
+        });
+        const data = await response.json();
+        if (!data.success || !data.invite || !data.invite.inviteUrl) {
+            throw new Error(data.error || 'No se pudo generar la URL temporal');
+        }
+        const esc = (value) => String(value || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+        const expiresAt = data.invite.expiresAt ? new Date(data.invite.expiresAt).toLocaleString() : 'N/A';
+        const resultHtml = `
+            <div style="padding:12px;border:1px solid rgba(15,23,42,.12);border-radius:10px;background:rgba(37,99,235,.04);">
+                <div style="font-weight:600;margin-bottom:10px;">URL temporal generada</div>
+                <label style="display:block;font-size:12px;color:var(--text-secondary);margin-bottom:4px;">Enlace para el usuario</label>
+                <div style="display:flex;gap:8px;align-items:center;">
+                    <input id="wgInviteUrlValue" type="text" readonly value="${esc(data.invite.inviteUrl)}" style="flex:1;">
+                    <button class="control-btn btn-secondary btn-small" type="button" onclick="appsCopyFromInput('wgInviteUrlValue')">Copiar</button>
+                    <a class="control-btn btn-primary btn-small" href="${esc(data.invite.inviteUrl)}" target="_blank" rel="noopener">Abrir</a>
+                </div>
+                <div style="margin-top:8px;font-size:12px;color:var(--text-secondary);">
+                    Expira: <strong>${esc(expiresAt)}</strong> · Descargas disponibles: <strong>${esc(data.invite.remainingDownloads)}</strong>
+                </div>
+            </div>
+        `;
+        const resultEl = document.getElementById('wireguardInviteResult');
+        if (resultEl) {
+            resultEl.innerHTML = resultHtml;
+        }
+        showNotification('URL temporal creada correctamente', 'success');
+    } catch (error) {
+        showNotification(`Error: ${error.message}`, 'error');
+    } finally {
+        hideLoadingOverlay();
+    }
+}
+
 // Mostrar modal para descargar configuración del cliente
 function showDownloadPeerConfigModal(interfaceName, ifaceData, peerData) {
     const modal = document.getElementById('downloadPeerConfigModal');
@@ -5030,8 +6091,8 @@ function showDownloadPeerConfigModal(interfaceName, ifaceData, peerData) {
                                 <label>Endpoint del Servidor (IP o dominio):</label>
                                 <input type="text" id="downloadPeerServerEndpoint" name="serverEndpoint" 
                                        placeholder="ejemplo.com:51820, 192.168.1.100:51820, 203.0.113.1:51820"
-                                       value="${peerData.endpoint || ''}">
-                                <small style="color: var(--text-secondary);">IP pública o dominio del servidor con el puerto. Si está vacío, se usará el valor configurado en el peer.</small>
+                                       value="${ifaceData.serverEndpoint || ''}">
+                                <small style="color: var(--text-secondary);">IP pública o dominio del servidor con el puerto. Si está vacío, se detectará automáticamente usando el host actual.</small>
                             </div>
                             <div class="form-group">
                                 <label>IPs Permitidas (qué puede alcanzar el cliente):</label>
@@ -5060,7 +6121,7 @@ function showDownloadPeerConfigModal(interfaceName, ifaceData, peerData) {
     document.getElementById('downloadPeerConfigModalTitle').textContent = `Configuración del Cliente - ${interfaceName}`;
     document.getElementById('downloadPeerInterfaceName').value = interfaceName;
     document.getElementById('downloadPeerPublicKey').value = peerData.publicKey || '';
-    document.getElementById('downloadPeerServerEndpoint').value = peerData.endpoint || '';
+    document.getElementById('downloadPeerServerEndpoint').value = ifaceData.serverEndpoint || '';
     
     // Determinar la IP del cliente desde AllowedIPs
     let clientIP = '10.0.0.2/32';
@@ -5073,7 +6134,7 @@ function showDownloadPeerConfigModal(interfaceName, ifaceData, peerData) {
             clientIP = peerData.allowedIPs[0];
         }
     }
-    document.getElementById('downloadPeerAllowedIPs').value = peerData.allowedIPs ? peerData.allowedIPs.join(', ') : '0.0.0.0/0';
+    document.getElementById('downloadPeerAllowedIPs').value = ifaceData.networkCidr || '0.0.0.0/0';
     
     document.getElementById('downloadPeerConfigModal').classList.add('active');
 }
@@ -5162,12 +6223,223 @@ document.addEventListener('keydown', (e) => {
         closeCreateInterfaceModal();
         closeAddPeerModal();
         closeEditPeerModal();
+        closeWireGuardInviteModal();
         closeDownloadPeerConfigModal();
+        closeCreateVmResultModal();
     }
 });
 
+async function loadCompatibleNasVolumesForVm() {
+    const response = await fetch(`${API_BASE}/api/nas/volumes`);
+    if (!response.ok) {
+        throw new Error(`No se pudieron cargar volúmenes NAS (${response.status})`);
+    }
+    const data = await response.json();
+    if (!data.success) {
+        throw new Error(data.error || 'No se pudieron cargar volúmenes NAS');
+    }
+    const volumes = Array.isArray(data.volumes) ? data.volumes : [];
+    return volumes.filter(item => {
+        const hostPath = String(item?.hostPath || '').trim();
+        return hostPath && !hostPath.startsWith('/var/lib/docker/');
+    });
+}
+
+async function loadVmNasAssignments(vmName) {
+    const response = await fetch(`${API_BASE}/api/vm/${encodeURIComponent(vmName)}/nas-volume`);
+    if (!response.ok) {
+        throw new Error(`No se pudo obtener asignación NAS (${response.status})`);
+    }
+    const data = await response.json();
+    if (!data.success) {
+        throw new Error(data.error || 'No se pudo obtener asignación NAS');
+    }
+    const assignments = Array.isArray(data.assignments)
+        ? data.assignments
+        : (data.assignment ? [data.assignment] : []);
+    return {
+        assignment: data.assignment || assignments[0] || null,
+        assignments
+    };
+}
+
+function renderVmNasAssignmentSection(vmName, compatibleVolumes, assignmentData) {
+    const assignments = Array.isArray(assignmentData?.assignments) ? assignmentData.assignments : [];
+    const assignedVolumeNames = new Set(assignments.map(item => String(item?.volumeName || '').trim()).filter(Boolean));
+    const options = compatibleVolumes.map(item => {
+        const name = String(item?.name || '').trim();
+        const hostPath = String(item?.hostPath || '').trim();
+        const isAssigned = assignedVolumeNames.has(name);
+        return `<option value="${appsEscapeHtml(name)}">${appsEscapeHtml(name)}${hostPath ? ` (${appsEscapeHtml(hostPath)})` : ''}${isAssigned ? ' · ya asignado' : ''}</option>`;
+    }).join('');
+    const assignmentsRows = assignments.length
+        ? assignments.map(item => {
+            const volumeName = String(item?.volumeName || '').trim();
+            const mountHint = String(item?.mountHint || '').trim();
+            const mountStatus = String(item?.mountStatus || '').trim().toLowerCase();
+            const mountError = String(item?.mountError || '').trim();
+            const mountWarning = String(item?.mountWarning || '').trim();
+            const mountCheckedAt = String(item?.mountCheckedAt || '').trim();
+            const mountStatusLabel = mountStatus === 'mounted'
+                ? 'Montado'
+                : (mountStatus === 'error' ? 'Error' : (mountStatus === 'pending' ? 'Pendiente' : 'Sin validar'));
+            const mountStatusClass = mountStatus === 'mounted'
+                ? 'status-online'
+                : (mountStatus === 'error' ? 'status-offline' : 'status-warning');
+            return `
+                <tr>
+                    <td>${appsEscapeHtml(volumeName)}</td>
+                    <td>${mountHint ? `<code>${appsEscapeHtml(mountHint)}</code>` : '-'}</td>
+                    <td><span class="status-indicator ${mountStatusClass}">${appsEscapeHtml(mountStatusLabel)}</span></td>
+                    <td>${mountCheckedAt ? `<code>${appsEscapeHtml(sftpEtlFormatDateTime(mountCheckedAt))}</code>` : '-'}</td>
+                    <td>
+                        <div class="sftp-etl-actions">
+                            <button type="button" class="control-btn btn-secondary" onclick="mountVmNasVolume('${appsEscapeHtml(vmName)}','${appsEscapeHtml(volumeName)}')">Montar</button>
+                        </div>
+                        ${mountError ? `<div class="card-description" style="color: var(--danger-color); margin-top: 6px;">${appsEscapeHtml(mountError)}</div>` : ''}
+                        ${mountWarning ? `<div class="card-description" style="color: var(--warning-color); margin-top: 6px;">${appsEscapeHtml(mountWarning)}</div>` : ''}
+                    </td>
+                </tr>
+            `;
+        }).join('')
+        : `
+            <tr>
+                <td colspan="5" class="text-muted">Sin volúmenes NAS asignados</td>
+            </tr>
+        `;
+    return `
+        <div class="storage-subsection" style="margin-top: 16px;">
+            <div class="subsection-title">Volúmenes NAS asignados a esta VM</div>
+            <div class="create-vm-form-grid" style="grid-template-columns: 1fr auto;">
+                <div class="form-group" style="margin: 0;">
+                    <label for="vmNasVolumeSelect">Volumen NAS</label>
+                    <select id="vmNasVolumeSelect">
+                        <option value="">Seleccionar volumen...</option>
+                        ${options}
+                    </select>
+                </div>
+                <div class="form-group" style="margin: 0; align-self: end;">
+                    <button type="button" class="control-btn btn-primary" onclick="saveVmNasAssignment('${appsEscapeHtml(vmName)}')">Agregar NAS</button>
+                </div>
+            </div>
+            <div class="sftp-etl-actions" style="margin-top:10px;">
+                <button type="button" class="control-btn btn-secondary" onclick="mountVmNasVolume('${appsEscapeHtml(vmName)}')">Montar todos en VM</button>
+            </div>
+            <div class="storage-table-wrapper" style="margin-top: 10px;">
+                <table class="storage-table">
+                    <thead>
+                        <tr>
+                            <th>Volumen</th>
+                            <th>Ruta en VM</th>
+                            <th>Estado</th>
+                            <th>Última validación</th>
+                            <th>Acción</th>
+                        </tr>
+                    </thead>
+                    <tbody>${assignmentsRows}</tbody>
+                </table>
+            </div>
+        </div>
+    `;
+}
+
+async function saveVmNasAssignment(vmName) {
+    if (!isAdminRole()) {
+        showNotification('Solo admin puede asignar volúmenes NAS', 'warning');
+        return;
+    }
+    const select = document.getElementById('vmNasVolumeSelect');
+    const volumeName = String(select?.value || '').trim();
+    if (!volumeName) {
+        showNotification('Selecciona un volumen NAS', 'warning');
+        return;
+    }
+    try {
+        showLoadingOverlay(`Asignando ${volumeName} a ${vmName}...`);
+        const response = await fetch(`${API_BASE}/api/vm/${encodeURIComponent(vmName)}/nas-volume`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ volumeName })
+        });
+        const data = await response.json();
+        if (!response.ok || !data.success) {
+            throw new Error(data.error || `No se pudo asignar volumen (${response.status})`);
+        }
+        const vmList = (appData.vms && appData.vms[currentKVM]) ? appData.vms[currentKVM] : [];
+        const vm = vmList.find(item => item && item.name === vmName);
+        const assignments = Array.isArray(data.assignments)
+            ? data.assignments
+            : (data.assignment ? [data.assignment] : []);
+        const firstAssignment = assignments[0] || data.assignment || null;
+        if (vm) {
+            vm.nasVolumes = assignments.map(item => item?.volumeName).filter(Boolean);
+            vm.nasAssignments = assignments;
+            vm.nasVolume = firstAssignment?.volumeName || volumeName;
+            vm.nasDiskDir = firstAssignment?.diskDir || vm.nasDiskDir || '';
+            vm.nasMountStatus = firstAssignment?.mountStatus || '';
+            vm.nasMountError = firstAssignment?.mountError || '';
+            vm.nasMountCheckedAt = firstAssignment?.mountCheckedAt || '';
+        }
+        const mountStatus = String(data.assignment?.mountStatus || '').trim().toLowerCase();
+        const mountError = String(data.assignment?.mountError || '').trim();
+        if (mountStatus && mountStatus !== 'mounted') {
+            showNotification(
+                mountError || `Volumen asignado, pero montaje pendiente en ${vmName}`,
+                'warning'
+            );
+        } else {
+            showNotification(`Volumen NAS ${volumeName} asignado a ${vmName}`, 'success');
+        }
+        await showStorageModal(vmName);
+        renderLayer1(currentKVM);
+    } catch (error) {
+        showNotification(error.message || 'No se pudo asignar volumen NAS', 'error');
+    } finally {
+        hideLoadingOverlay();
+    }
+}
+
+async function mountVmNasVolume(vmName, selectedVolumeName = '') {
+    if (!isAdminRole()) {
+        showNotification('Solo admin puede montar volúmenes NAS', 'warning');
+        return;
+    }
+    try {
+        selectedVolumeName = String(selectedVolumeName || '').trim();
+        const label = selectedVolumeName
+            ? `Montando ${selectedVolumeName} en ${vmName}...`
+            : `Montando todos los volúmenes NAS en ${vmName}...`;
+        showLoadingOverlay(label);
+        const response = await fetch(`${API_BASE}/api/vm/${encodeURIComponent(vmName)}/nas-volume/mount`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(selectedVolumeName ? { volumeName: selectedVolumeName } : {})
+        });
+        const data = await response.json();
+        if (!response.ok || !data.success) {
+            throw new Error(data.error || 'No se pudo montar el volumen NAS en la VM');
+        }
+        if (data.mounted) {
+            showNotification(
+                selectedVolumeName
+                    ? `Volumen ${selectedVolumeName} montado en ${vmName}`
+                    : `Volúmenes NAS montados en ${vmName}`,
+                'success'
+            );
+        } else {
+            showNotification(data.warning || 'No se logró confirmar el montaje NAS', 'warning');
+        }
+        await showStorageModal(vmName);
+        renderLayer1(currentKVM);
+    } catch (error) {
+        showNotification(error.message || 'No se pudo montar el volumen NAS', 'error');
+    } finally {
+        hideLoadingOverlay();
+    }
+}
+
 // Mostrar modal de almacenamiento
-function showStorageModal(vmName) {
+async function showStorageModal(vmName) {
     if (!currentVMStorageData) {
         showNotification('No hay datos de almacenamiento disponibles', 'error');
         return;
@@ -5181,11 +6453,33 @@ function showStorageModal(vmName) {
     
     modalTitle.textContent = `Almacenamiento - ${vmName}`;
     
+    modal.classList.add('active');
     const { disks, pools, volumes } = currentVMStorageData;
     const storageHtml = renderStorageInfo(disks, pools, volumes);
-    
     modalBody.innerHTML = storageHtml;
-    modal.classList.add('active');
+    try {
+        const [compatibleVolumes, assignmentData] = await Promise.all([
+            loadCompatibleNasVolumesForVm(),
+            loadVmNasAssignments(vmName)
+        ]);
+        if (!compatibleVolumes.length) {
+            modalBody.innerHTML += `
+                <div class="storage-subsection" style="margin-top: 16px;">
+                    <div class="subsection-title">Asignación de Volumen NAS (VM existente)</div>
+                    <div class="card-description">No hay volúmenes NAS compatibles disponibles.</div>
+                </div>
+            `;
+            return;
+        }
+        modalBody.innerHTML += renderVmNasAssignmentSection(vmName, compatibleVolumes, assignmentData);
+    } catch (error) {
+        modalBody.innerHTML += `
+            <div class="storage-subsection" style="margin-top: 16px;">
+                <div class="subsection-title">Asignación de Volumen NAS (VM existente)</div>
+                <div class="card-description" style="color: var(--danger-color);">${appsEscapeHtml(error.message || 'No se pudo cargar asignación NAS')}</div>
+            </div>
+        `;
+    }
 }
 
 // Cerrar modal de almacenamiento
@@ -5248,13 +6542,17 @@ function showKvmPanel() {
     }
     setAppsBackupLayout(false);
     setAppsLayout(false);
+    setWireGuardLayout(false);
+    setNasLayout(false);
     renderLayer0();
 }
 
 // ==================== MODULO APPS ====================
 
 function showAppsPanel() {
-    if (!guardAdminSection('Apps')) {
+    if (!hasModuleAccess([DEMO_MODULES.APPS])) {
+        showNotification('No tienes acceso al módulo Apps(Admin)', 'warning');
+        navigateToFirstAllowedPanel();
         return;
     }
     if (metricsUpdateInterval) {
@@ -5267,6 +6565,8 @@ function showAppsPanel() {
     }
     setAppsBackupLayout(false);
     setAppsLayout(true);
+    setWireGuardLayout(false);
+    setNasLayout(false);
     document.querySelectorAll('.content-panel').forEach(panel => {
         panel.classList.add('hidden');
     });
@@ -5278,6 +6578,11 @@ function showAppsPanel() {
 }
 
 function showAppsBackupPanel() {
+    if (!hasModuleAccess([DEMO_MODULES.APPS_BACKUP])) {
+        showNotification('No tienes acceso al módulo Apps(Desarrollador)', 'warning');
+        navigateToFirstAllowedPanel();
+        return;
+    }
     if (metricsUpdateInterval) {
         clearInterval(metricsUpdateInterval);
         metricsUpdateInterval = null;
@@ -5288,6 +6593,8 @@ function showAppsBackupPanel() {
     }
     setAppsBackupLayout(true);
     setAppsLayout(false);
+    setWireGuardLayout(false);
+    setNasLayout(false);
     document.querySelectorAll('.content-panel').forEach(panel => {
         panel.classList.add('hidden');
     });
@@ -5298,7 +6605,12 @@ function showAppsBackupPanel() {
     }
 }
 
-function showDomainsPanel() {
+function showSftpEtlPanel() {
+    if (!hasModuleAccess([DEMO_MODULES.APPS_BACKUP])) {
+        showNotification('No tienes acceso al módulo Volúmenes NAS', 'warning');
+        navigateToFirstAllowedPanel();
+        return;
+    }
     if (metricsUpdateInterval) {
         clearInterval(metricsUpdateInterval);
         metricsUpdateInterval = null;
@@ -5309,6 +6621,650 @@ function showDomainsPanel() {
     }
     setAppsBackupLayout(false);
     setAppsLayout(false);
+    setWireGuardLayout(false);
+    setNasLayout(true);
+    document.querySelectorAll('.content-panel').forEach(panel => {
+        panel.classList.add('hidden');
+    });
+    const panel = document.getElementById('sftpEtlPanel');
+    if (panel) {
+        panel.classList.remove('hidden');
+        loadSftpEtlData();
+    }
+}
+
+function sftpEtlFormatDateTime(value) {
+    if (!value) return 'N/A';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return 'N/A';
+    return date.toLocaleString('es-CL');
+}
+
+function sftpEtlFormatBytes(value) {
+    const bytes = Number(value);
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+    const power = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+    const scaled = bytes / (1024 ** power);
+    return `${scaled.toFixed(power === 0 ? 0 : 2)} ${units[power]}`;
+}
+
+function sftpEtlFormatPercent(value) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) return 'N/A';
+    return `${numeric.toFixed(1)}%`;
+}
+
+function sftpEtlCurrentStatus() {
+    return sftpEtlState && sftpEtlState.status ? sftpEtlState.status : { volumes: [] };
+}
+
+function renderSftpEtlPanel() {
+    const content = document.getElementById('sftpEtlContent');
+    if (!content) return;
+    const status = sftpEtlCurrentStatus() || { volumes: [] };
+    const volumes = Array.isArray(status.volumes) ? status.volumes : [];
+    const volumesHtml = volumes.length
+        ? volumes.map(item => {
+            const usage = item.usage || {};
+            const nameEscaped = String(item.name || '').replace(/'/g, "\\'");
+            const objectiveSizeGB = Number(item.requestedSizeGB) || 0;
+            const configuredRealSizeGB = Number(item.realSizeGB) || objectiveSizeGB || 0;
+            const configuredRealSizeBytes = configuredRealSizeGB > 0
+                ? configuredRealSizeGB * 1024 * 1024 * 1024
+                : (Number(usage.totalBytes) || 0);
+            const realSizeLabel = configuredRealSizeBytes > 0
+                ? sftpEtlFormatBytes(configuredRealSizeBytes)
+                : 'N/A';
+            return `
+                <tr class="nas-volume-row" onclick="openNasVolumeDetailsModal('${nameEscaped}')">
+                    <td><code>${appsEscapeHtml(item.name || '')}</code></td>
+                    <td>${appsEscapeHtml(item.hostPath || item.mountPoint || 'N/A')}</td>
+                    <td>${appsEscapeHtml(sftpEtlFormatBytes(usage.usedBytes || 0))}</td>
+                    <td>${appsEscapeHtml(sftpEtlFormatBytes(usage.availBytes || 0))}</td>
+                    <td>${appsEscapeHtml(sftpEtlFormatPercent(usage.usePercent || 0))}</td>
+                    <td>${appsEscapeHtml(String(objectiveSizeGB || 0))} GB</td>
+                    <td>${appsEscapeHtml(realSizeLabel)}</td>
+                </tr>
+            `;
+        }).join('')
+        : '<tr><td colspan="7">No hay volúmenes NAS creados</td></tr>';
+
+    content.innerHTML = `
+        <div class="sftp-etl-grid">
+            <div class="card sftp-etl-card">
+                <div class="card-header">
+                    <div class="card-title">Crear volumen NAS</div>
+                </div>
+                <div class="card-description">Crea volúmenes Docker para almacenamiento compartido y selecciónalos al crear VMs.</div>
+                <div class="create-vm-form-grid" style="margin-top:10px;">
+                    <div class="form-group">
+                        <label for="nasVolumeName">Nombre</label>
+                        <input id="nasVolumeName" type="text" placeholder="nas-proyectos-a">
+                    </div>
+                    <div class="form-group">
+                        <label for="nasVolumeSize">Tamaño objetivo (GB)</label>
+                        <input id="nasVolumeSize" type="number" min="1" step="10" value="1500">
+                    </div>
+                    <div class="form-group">
+                        <label for="nasVolumeRealSize">Tamaño real (GB)</label>
+                        <input id="nasVolumeRealSize" type="number" min="1" step="10" value="1500">
+                    </div>
+                </div>
+                <div class="sftp-etl-actions">
+                    <button class="control-btn btn-primary" type="button" onclick="sftpEtlCreateNasVolume()">Crear volumen</button>
+                </div>
+            </div>
+            <div class="card sftp-etl-card">
+                <div class="card-header">
+                    <div class="card-title">Volúmenes NAS disponibles</div>
+                </div>
+                <table class="sftp-table">
+                    <thead>
+                        <tr>
+                            <th>Volumen</th>
+                            <th>Ruta</th>
+                            <th>Usado</th>
+                            <th>Libre</th>
+                            <th>%</th>
+                            <th>Tamaño objetivo</th>
+                            <th>Tamaño real</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        ${volumesHtml}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    `;
+}
+
+async function loadSftpEtlData() {
+    const content = document.getElementById('sftpEtlContent');
+    if (content) {
+        content.innerHTML = '<div class="card-description">Cargando volúmenes NAS...</div>';
+    }
+    try {
+        const response = await fetch(`${API_BASE}/api/nas/volumes`);
+        const data = await response.json();
+        if (!data.success) {
+            throw new Error(data.error || 'No se pudieron cargar volúmenes NAS');
+        }
+        sftpEtlState = {
+            status: { volumes: Array.isArray(data.volumes) ? data.volumes : [] },
+            lastUpdated: Date.now(),
+            error: ''
+        };
+        renderSftpEtlPanel();
+    } catch (error) {
+        sftpEtlState = {
+            status: null,
+            lastUpdated: Date.now(),
+            error: String(error?.message || 'No se pudieron cargar volúmenes NAS')
+        };
+        if (content) {
+            content.innerHTML = `<div class="card-description">${appsEscapeHtml(sftpEtlState.error)}</div>`;
+        }
+        showNotification(sftpEtlState.error, 'error');
+    }
+}
+
+function sftpEtlFormatShortDateTime(value) {
+    if (!value) return 'N/A';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return 'N/A';
+    return date.toLocaleString('es-CL', { hour12: false });
+}
+
+function appsEscapeJsString(value) {
+    return String(value || '')
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'")
+        .replace(/\r/g, '')
+        .replace(/\n/g, '\\n');
+}
+
+function renderNasBar(label, value, total, colorClass = '') {
+    const numericValue = Number(value) || 0;
+    const numericTotal = Number(total) || 0;
+    const percent = numericTotal > 0 ? Math.max(0, Math.min(100, (numericValue / numericTotal) * 100)) : 0;
+    return `
+        <div class="nas-chart-row">
+            <div class="nas-chart-label">${appsEscapeHtml(label)}</div>
+            <div class="nas-chart-bar-wrap">
+                <div class="nas-chart-bar ${colorClass}" style="width:${percent.toFixed(1)}%"></div>
+            </div>
+            <div class="nas-chart-value">${appsEscapeHtml(sftpEtlFormatBytes(numericValue))}</div>
+        </div>
+    `;
+}
+
+function renderNasBrowserRows(volumeName, entries = []) {
+    if (!Array.isArray(entries) || !entries.length) {
+        return '<tr><td colspan="5">Carpeta vacía</td></tr>';
+    }
+    const safeVolume = appsEscapeJsString(volumeName);
+    return entries.map(entry => {
+        const isDir = String(entry?.type || '') === 'dir';
+        const entryPath = appsEscapeJsString(String(entry?.path || ''));
+        const entryName = appsEscapeJsString(String(entry?.name || ''));
+        const kind = isDir ? 'Carpeta' : 'Archivo';
+        const icon = isDir ? renderIcon('folder', 'icon-sm') : renderIcon('list', 'icon-sm');
+        const openButton = isDir
+            ? `<button class="control-btn btn-secondary btn-sm" type="button" onclick="sftpEtlNavigateNasVolume('${safeVolume}', '${entryPath}')">Abrir</button>`
+            : '';
+        const deleteButton = `
+            <button class="control-btn btn-danger btn-sm" type="button"
+                onclick="sftpEtlDeleteNasEntry('${safeVolume}', '${entryPath}', '${isDir ? 'dir' : 'file'}', '${entryName}')">
+                Eliminar
+            </button>
+        `;
+        const actions = `
+            <div class="nas-row-actions">
+                ${openButton}
+                ${deleteButton}
+            </div>
+        `;
+        return `
+            <tr>
+                <td>${icon}</td>
+                <td title="${appsEscapeHtml(entry?.name || '')}">${appsEscapeHtml(entry?.name || '')}</td>
+                <td>${appsEscapeHtml(kind)}</td>
+                <td>${appsEscapeHtml(sftpEtlFormatBytes(entry?.sizeBytes || 0))}</td>
+                <td>${actions}</td>
+            </tr>
+        `;
+    }).join('');
+}
+
+function renderNasBrowserBreadcrumbs(volumeName, breadcrumbs = []) {
+    const safeVolume = appsEscapeJsString(volumeName);
+    const items = Array.isArray(breadcrumbs) && breadcrumbs.length
+        ? breadcrumbs
+        : [{ name: 'root', path: '' }];
+    return items.map(item => {
+        const pathValue = appsEscapeJsString(String(item?.path || ''));
+        return `<button class="nas-breadcrumb" type="button" onclick="sftpEtlNavigateNasVolume('${safeVolume}', '${pathValue}')">${appsEscapeHtml(item?.name || 'root')}</button>`;
+    }).join('<span class="nas-breadcrumb-sep">/</span>');
+}
+
+async function sftpEtlNavigateNasVolume(volumeName, browsePath = '') {
+    const safeVolumeName = String(volumeName || '').trim();
+    if (!safeVolumeName) return;
+    const safePath = String(browsePath || '').trim();
+    const browserBody = document.getElementById('nasVolumeBrowserBody');
+    const browserPath = document.getElementById('nasVolumeBrowserPath');
+    const browserCrumbs = document.getElementById('nasVolumeBrowserCrumbs');
+    const upButton = document.getElementById('nasVolumeBrowserUpButton');
+    if (browserBody) {
+        browserBody.innerHTML = '<div class="card-description">Cargando contenido...</div>';
+    }
+    try {
+        const response = await fetch(`${API_BASE}/api/nas/volumes/${encodeURIComponent(safeVolumeName)}/browse?path=${encodeURIComponent(safePath)}`);
+        const data = await response.json();
+        if (!response.ok || !data.success) {
+            throw new Error(data.error || 'No se pudo navegar el volumen');
+        }
+        const browser = data.browser || {};
+        const currentPath = String(browser.currentPath || '').trim();
+        const parentPath = String(browser.parentPath || '').trim();
+        nasVolumeBrowserState = { volumeName: safeVolumeName, currentPath, parentPath };
+        if (browserPath) {
+            browserPath.innerHTML = `Ruta actual: <code>/${appsEscapeHtml(currentPath)}</code>`;
+        }
+        if (browserCrumbs) {
+            browserCrumbs.innerHTML = renderNasBrowserBreadcrumbs(safeVolumeName, browser.breadcrumbs || []);
+        }
+        if (upButton) {
+            upButton.disabled = !currentPath;
+        }
+        const rowsHtml = renderNasBrowserRows(safeVolumeName, browser.entries || []);
+        const truncatedNote = browser.truncated
+            ? '<div class="card-description">Mostrando primeros 600 elementos.</div>'
+            : '';
+        if (browserBody) {
+            browserBody.innerHTML = `
+                <table class="sftp-table nas-browser-table">
+                    <thead>
+                        <tr>
+                            <th></th>
+                            <th>Nombre</th>
+                            <th>Tipo</th>
+                            <th>Tamaño</th>
+                            <th>Acción</th>
+                        </tr>
+                    </thead>
+                    <tbody>${rowsHtml}</tbody>
+                </table>
+                ${truncatedNote}
+            `;
+        }
+    } catch (error) {
+        if (browserBody) {
+            browserBody.innerHTML = `<div class="card-description">${appsEscapeHtml(error.message || 'No se pudo cargar el contenido')}</div>`;
+        }
+        showNotification(error.message || 'No se pudo cargar el contenido del volumen', 'error');
+    }
+}
+
+function sftpEtlReloadCurrentNasVolume() {
+    if (!nasVolumeBrowserState.volumeName) return;
+    sftpEtlNavigateNasVolume(nasVolumeBrowserState.volumeName, nasVolumeBrowserState.currentPath || '');
+}
+
+function sftpEtlNavigateNasVolumeUp() {
+    const current = String(nasVolumeBrowserState.currentPath || '').trim();
+    if (!nasVolumeBrowserState.volumeName) return;
+    const parentPath = String(nasVolumeBrowserState.parentPath || '').trim();
+    if (!current && !parentPath) return;
+    sftpEtlNavigateNasVolume(nasVolumeBrowserState.volumeName, parentPath);
+}
+
+function arrayBufferToBase64(buffer) {
+    let binary = '';
+    const bytes = new Uint8Array(buffer);
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+        const chunk = bytes.subarray(i, i + chunkSize);
+        binary += String.fromCharCode.apply(null, chunk);
+    }
+    return btoa(binary);
+}
+
+function sftpEtlPickNasVolumeFile() {
+    const input = document.getElementById('nasVolumeUploadInput');
+    if (!input) return;
+    input.value = '';
+    input.click();
+}
+
+async function sftpEtlHandleNasVolumeUpload(event) {
+    const input = event?.target;
+    const file = input?.files?.[0];
+    if (!file || !nasVolumeBrowserState.volumeName) return;
+    if (file.size > NAS_UPLOAD_MAX_BYTES) {
+        showNotification(`Archivo excede ${Math.floor(NAS_UPLOAD_MAX_BYTES / (1024 * 1024))} MB`, 'warning');
+        return;
+    }
+    try {
+        showLoadingOverlay(`Subiendo ${file.name}...`);
+        const fileBuffer = await file.arrayBuffer();
+        const contentBase64 = arrayBufferToBase64(fileBuffer);
+        const response = await fetch(`${API_BASE}/api/nas/volumes/${encodeURIComponent(nasVolumeBrowserState.volumeName)}/upload`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                path: nasVolumeBrowserState.currentPath || '',
+                fileName: file.name,
+                contentBase64
+            })
+        });
+        const data = await response.json();
+        if (!response.ok || !data.success) {
+            throw new Error(data.error || 'No se pudo subir el archivo');
+        }
+        showNotification(`Archivo subido: ${file.name}`, 'success');
+        const refreshVolume = String(nasVolumeBrowserState.volumeName || '').trim();
+        const refreshPath = String(nasVolumeBrowserState.currentPath || '').trim();
+        await openNasVolumeDetailsModal(refreshVolume, refreshPath);
+        await loadSftpEtlData();
+    } catch (error) {
+        showNotification(error.message || 'No se pudo subir el archivo', 'error');
+    } finally {
+        hideLoadingOverlay();
+    }
+}
+
+async function sftpEtlCreateNasFolder() {
+    if (!nasVolumeBrowserState.volumeName) return;
+    const input = document.getElementById('nasVolumeCreateFolderInput');
+    const folderName = String(input?.value || '').trim();
+    if (!folderName) {
+        showNotification('Debes indicar el nombre de la carpeta', 'warning');
+        return;
+    }
+    try {
+        showLoadingOverlay(`Creando carpeta ${folderName}...`);
+        const response = await fetch(`${API_BASE}/api/nas/volumes/${encodeURIComponent(nasVolumeBrowserState.volumeName)}/mkdir`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                path: nasVolumeBrowserState.currentPath || '',
+                folderName
+            })
+        });
+        const data = await response.json();
+        if (!response.ok || !data.success) {
+            throw new Error(data.error || 'No se pudo crear la carpeta');
+        }
+        if (input) input.value = '';
+        showNotification(`Carpeta creada: ${folderName}`, 'success');
+        const refreshVolume = String(nasVolumeBrowserState.volumeName || '').trim();
+        const refreshPath = String(nasVolumeBrowserState.currentPath || '').trim();
+        await openNasVolumeDetailsModal(refreshVolume, refreshPath);
+        await loadSftpEtlData();
+    } catch (error) {
+        showNotification(error.message || 'No se pudo crear la carpeta', 'error');
+    } finally {
+        hideLoadingOverlay();
+    }
+}
+
+async function sftpEtlDeleteNasEntry(volumeName, entryPath, entryType = 'file', entryName = '') {
+    const safeVolumeName = String(volumeName || '').trim();
+    const safePath = String(entryPath || '').trim();
+    if (!safeVolumeName || !safePath) return;
+    const typeLabel = String(entryType || '').trim() === 'dir' ? 'carpeta' : 'archivo';
+    const displayName = String(entryName || '').trim() || safePath;
+    const ok = window.confirm(`¿Eliminar ${typeLabel} "${displayName}"?\nEsta acción no se puede deshacer.`);
+    if (!ok) return;
+    try {
+        showLoadingOverlay(`Eliminando ${typeLabel}...`);
+        const response = await fetch(`${API_BASE}/api/nas/volumes/${encodeURIComponent(safeVolumeName)}/delete`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ targetPath: safePath })
+        });
+        const data = await response.json();
+        if (!response.ok || !data.success) {
+            throw new Error(data.error || 'No se pudo eliminar');
+        }
+        showNotification(`${typeLabel} eliminado: ${displayName}`, 'success');
+        const refreshVolume = String(nasVolumeBrowserState.volumeName || '').trim();
+        const refreshPath = String(nasVolumeBrowserState.currentPath || '').trim();
+        await openNasVolumeDetailsModal(refreshVolume, refreshPath);
+        await loadSftpEtlData();
+    } catch (error) {
+        showNotification(error.message || 'No se pudo eliminar', 'error');
+    } finally {
+        hideLoadingOverlay();
+    }
+}
+
+async function openNasVolumeDetailsModal(volumeName, initialPath = '') {
+    const modalId = 'nasVolumeDetailsModal';
+    const existing = document.getElementById(modalId);
+    if (existing) existing.remove();
+    const baseHtml = `
+        <div class="modal-overlay" id="${modalId}" onclick="closeNasVolumeDetailsModal(event)">
+            <div class="modal-content modal-large" onclick="event.stopPropagation()">
+                <div class="modal-header">
+                    <h3>Volumen NAS: ${appsEscapeHtml(volumeName)}</h3>
+                    <button class="modal-close" onclick="closeNasVolumeDetailsModal()">&times;</button>
+                </div>
+                <div class="modal-body" id="nasVolumeDetailsBody">
+                    <div class="card-description">Cargando detalle...</div>
+                </div>
+            </div>
+        </div>
+    `;
+    document.body.insertAdjacentHTML('beforeend', baseHtml);
+    const modal = document.getElementById(modalId);
+    if (modal) modal.classList.add('active');
+
+    try {
+        const response = await fetch(`${API_BASE}/api/nas/volumes/${encodeURIComponent(volumeName)}`);
+        const data = await response.json();
+        if (!response.ok || !data.success) {
+            throw new Error(data.error || 'No se pudo obtener detalle del volumen');
+        }
+        const details = data.details || {};
+        const volume = details.volume || {};
+        const usage = volume.usage || {};
+        const branches = details.branches || {};
+        const uploads = details.uploads || {};
+        const recent = Array.isArray(details.recentFiles) ? details.recentFiles : [];
+        const legacy = details.legacy || null;
+        const totalBytes = Number(usage.totalBytes) || (Number(usage.usedBytes) + Number(usage.availBytes)) || 0;
+        const branchTotal = Number(branches.totalBytes) || (Number(branches.canBytes) + Number(branches.casBytes)) || 0;
+        const recentHtml = recent.length
+            ? recent.slice(0, 12).map(file => `
+                <tr>
+                    <td title="${appsEscapeHtml(file.path || '')}">${appsEscapeHtml(file.name || '')}</td>
+                    <td>${appsEscapeHtml(String(file.user || '').toUpperCase())}</td>
+                    <td>${appsEscapeHtml(sftpEtlFormatShortDateTime(file.modifiedAt))}</td>
+                    <td>${appsEscapeHtml(sftpEtlFormatBytes(file.sizeBytes || 0))}</td>
+                </tr>
+            `).join('')
+            : '<tr><td colspan="4">Sin archivos recientes</td></tr>';
+
+        const body = document.getElementById('nasVolumeDetailsBody');
+        if (!body) return;
+        const safeVolumeNameJs = appsEscapeJsString(volumeName);
+        body.innerHTML = `
+            <div class="sftp-etl-grid">
+                <div class="card sftp-etl-card">
+                    <div class="card-header"><div class="card-title">Uso de volumen</div></div>
+                    <div class="card-stats">
+                        <span>Ruta: <code>${appsEscapeHtml(volume.hostPath || volume.mountPoint || 'N/A')}</code></span>
+                        <span>Total: <code>${appsEscapeHtml(sftpEtlFormatBytes(totalBytes))}</code></span>
+                        <span>Usado: <code>${appsEscapeHtml(sftpEtlFormatBytes(usage.usedBytes || 0))}</code></span>
+                        <span>Libre: <code>${appsEscapeHtml(sftpEtlFormatBytes(usage.availBytes || 0))}</code></span>
+                    </div>
+                    <div class="nas-chart">
+                        ${renderNasBar('Usado', usage.usedBytes || 0, totalBytes, 'is-used')}
+                        ${renderNasBar('Libre', usage.availBytes || 0, totalBytes, 'is-free')}
+                    </div>
+                </div>
+                <div class="card sftp-etl-card">
+                    <div class="card-header"><div class="card-title">Actividad</div></div>
+                    <div class="card-stats">
+                        <span>Subidos 24h: <code>${appsEscapeHtml(String((uploads.last24h || {}).total || 0))}</code></span>
+                        <span>Subidos 7d: <code>${appsEscapeHtml(String((uploads.last7d || {}).total || 0))}</code></span>
+                        ${legacy ? `<span>Último backup: <code>${appsEscapeHtml(sftpEtlFormatDateTime(legacy.backup?.lastBackupAt || ''))}</code></span>` : ''}
+                        ${legacy ? `<span>Próximo backup: <code>${appsEscapeHtml(sftpEtlFormatDateTime(legacy.backup?.nextBackupAt || ''))}</code></span>` : ''}
+                        ${legacy ? `<span>Resultado backup: <code>${appsEscapeHtml(String(legacy.backup?.result || 'N/A').toUpperCase())}</code></span>` : ''}
+                        ${legacy ? `<span>Contenedor: <code>${appsEscapeHtml(legacy.container?.status || 'N/A')}</code></span>` : ''}
+                    </div>
+                </div>
+                <div class="card sftp-etl-card">
+                    <div class="card-header"><div class="card-title">Últimos archivos</div></div>
+                    <table class="sftp-table">
+                        <thead>
+                            <tr><th>Archivo</th><th>Usuario</th><th>Hora</th><th>Tamaño</th></tr>
+                        </thead>
+                        <tbody>${recentHtml}</tbody>
+                    </table>
+                </div>
+                <div class="card sftp-etl-card nas-browser-card">
+                    <div class="card-header">
+                        <div class="card-title">Explorador de archivos</div>
+                    </div>
+                    <div class="sftp-etl-actions nas-browser-actions">
+                        <button class="control-btn btn-secondary" type="button" onclick="sftpEtlNavigateNasVolume('${safeVolumeNameJs}', '')">Raíz</button>
+                        <button class="control-btn btn-secondary" id="nasVolumeBrowserUpButton" type="button" onclick="sftpEtlNavigateNasVolumeUp()">Atrás</button>
+                        <button class="control-btn btn-primary" type="button" onclick="sftpEtlPickNasVolumeFile()">Subir archivo</button>
+                        <button class="control-btn btn-secondary" type="button" onclick="sftpEtlReloadCurrentNasVolume()">Actualizar</button>
+                    </div>
+                    <div class="nas-folder-create">
+                        <input id="nasVolumeCreateFolderInput" type="text" placeholder="Nueva carpeta">
+                        <button class="control-btn btn-primary" type="button" onclick="sftpEtlCreateNasFolder()">Crear carpeta</button>
+                    </div>
+                    <input id="nasVolumeUploadInput" type="file" style="display:none" onchange="sftpEtlHandleNasVolumeUpload(event)">
+                    <div class="nas-browser-path" id="nasVolumeBrowserPath">Ruta actual: <code>/</code></div>
+                    <div class="nas-browser-breadcrumbs" id="nasVolumeBrowserCrumbs"></div>
+                    <div id="nasVolumeBrowserBody">
+                        <div class="card-description">Cargando contenido...</div>
+                    </div>
+                </div>
+            </div>
+        `;
+        await sftpEtlNavigateNasVolume(volumeName, initialPath || '');
+    } catch (error) {
+        const body = document.getElementById('nasVolumeDetailsBody');
+        if (body) {
+            body.innerHTML = `<div class="card-description">${appsEscapeHtml(error.message || 'No se pudo cargar el detalle')}</div>`;
+        }
+        showNotification(error.message || 'No se pudo cargar el detalle del volumen', 'error');
+    }
+}
+
+function closeNasVolumeDetailsModal(event) {
+    if (event && event.target !== event.currentTarget) return;
+    const modal = document.getElementById('nasVolumeDetailsModal');
+    nasVolumeBrowserState = { volumeName: '', currentPath: '', parentPath: '' };
+    if (modal) modal.remove();
+}
+
+async function sftpEtlCreateNasVolume() {
+    const nameInput = document.getElementById('nasVolumeName');
+    const sizeInput = document.getElementById('nasVolumeSize');
+    const realSizeInput = document.getElementById('nasVolumeRealSize');
+    const name = String(nameInput?.value || '').trim();
+    const sizeGB = parseInt(sizeInput?.value || '0', 10) || 0;
+    const realSizeGB = parseInt(realSizeInput?.value || '0', 10) || 0;
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,126}$/.test(name)) {
+        showNotification('Nombre de volumen NAS inválido', 'warning');
+        return;
+    }
+    if (!Number.isFinite(sizeGB) || sizeGB <= 0) {
+        showNotification('Debe indicar un tamaño objetivo mayor a 0 GB', 'warning');
+        return;
+    }
+    if (!Number.isFinite(realSizeGB) || realSizeGB <= 0) {
+        showNotification('Debe indicar un tamaño real mayor a 0 GB', 'warning');
+        return;
+    }
+    if (sizeGB > realSizeGB) {
+        showNotification('El tamaño objetivo no puede ser mayor al tamaño real', 'warning');
+        return;
+    }
+    if (sftpEtlBackupBusy) return;
+    sftpEtlBackupBusy = true;
+    try {
+        const response = await fetch(`${API_BASE}/api/nas/volumes`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, objectiveSizeGB: sizeGB, realSizeGB })
+        });
+        const data = await response.json();
+        if (!data.success) {
+            throw new Error(data.error || 'No se pudo crear el volumen NAS');
+        }
+        showNotification(`Volumen NAS ${name} creado`, 'success');
+        if (nameInput) nameInput.value = '';
+        if (sizeInput) sizeInput.value = '1500';
+        if (realSizeInput) realSizeInput.value = '1500';
+    } catch (error) {
+        showNotification(error.message || 'Error creando volumen NAS', 'error');
+    } finally {
+        sftpEtlBackupBusy = false;
+        await loadSftpEtlData();
+    }
+}
+
+async function sftpEtlControlContainer(action) {
+    const appId = sftpEtlContainerAppId();
+    try {
+        const response = await fetch(`${API_BASE}/api/apps/docker/control`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ appId, action })
+        });
+        const data = await response.json();
+        if (!data.success) throw new Error(data.error || 'No se pudo controlar el contenedor');
+        showNotification(`Contenedor ${action} ejecutado`, 'success');
+        await loadSftpEtlData();
+    } catch (error) {
+        showNotification(error.message, 'error');
+    }
+}
+
+async function sftpEtlOpenLogs() {
+    const appId = sftpEtlContainerAppId();
+    try {
+        const response = await fetch(`${API_BASE}/api/apps/docker/logs`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ appId, tail: 120 })
+        });
+        const data = await response.json();
+        if (!data.success) throw new Error(data.error || 'No se pudieron cargar logs');
+        showAppsLogsModal('Logs - sftp-etl', data.logs || '');
+    } catch (error) {
+        showNotification(error.message, 'error');
+    }
+}
+
+function showDomainsPanel() {
+    if (!hasModuleAccess([DEMO_MODULES.DOMAINS])) {
+        showNotification('No tienes acceso al módulo Dominios', 'warning');
+        navigateToFirstAllowedPanel();
+        return;
+    }
+    if (metricsUpdateInterval) {
+        clearInterval(metricsUpdateInterval);
+        metricsUpdateInterval = null;
+    }
+    if (openvpnUpdateInterval) {
+        clearInterval(openvpnUpdateInterval);
+        openvpnUpdateInterval = null;
+    }
+    setAppsBackupLayout(false);
+    setAppsLayout(false);
+    setWireGuardLayout(false);
+    setNasLayout(false);
     document.querySelectorAll('.content-panel').forEach(panel => {
         panel.classList.add('hidden');
     });
@@ -5732,7 +7688,7 @@ async function fetchAppsBackupState() {
     const response = await fetch(`${API_BASE}/api/apps-backup/state`);
     const data = await response.json();
     if (data.success) {
-        appsBackupState = data.state || { apps: {}, deployments: {} };
+        appsBackupState = data.state || { apps: {}, deployments: {}, history: [] };
     }
 }
 
@@ -5760,6 +7716,13 @@ function appsBackupNormalizeRepoKey(value) {
     normalized = normalized.replace(/^https?:\/\//, '');
     normalized = normalized.replace(/\.git$/, '');
     return normalized.toLowerCase();
+}
+
+function appsBackupRepoNameFromUrl(repoUrl) {
+    const normalized = appsBackupNormalizeRepoUrl(repoUrl);
+    if (!normalized) return '';
+    const parts = normalized.split('/').filter(Boolean);
+    return (parts[parts.length - 1] || '').toLowerCase();
 }
 
 function appsBackupGetDemoAlertCounts(app) {
@@ -5821,6 +7784,159 @@ function appsBackupFindAppIdByRepoUrl(repoUrl) {
     return match?.id || '';
 }
 
+function appsBackupGetDeployUiState(appId) {
+    if (!appsBackupDeployUiState[appId]) {
+        appsBackupDeployUiState[appId] = {
+            selectedVm: 'random',
+            selectedTarget: '',
+            selectedRef: '',
+            loadingRefs: false,
+            busyAction: '',
+            refsError: '',
+            refsLoadedAt: '',
+            deployErrorCode: '',
+            deployErrorHint: ''
+        };
+    }
+    return appsBackupDeployUiState[appId];
+}
+
+function appsBackupSetDeployUiState(appId, patch = {}, rerender = false) {
+    const current = appsBackupGetDeployUiState(appId);
+    appsBackupDeployUiState[appId] = { ...current, ...patch };
+    if (rerender) {
+        const modal = document.getElementById('appsBackupDeployModal');
+        if (modal && modal.classList.contains('active') && modal.dataset.appId === appId) {
+            appsBackupRenderDeployModal(appId);
+        }
+    }
+}
+
+function appsBackupBuildDeployTargets(app) {
+    const detected = appsBackupGetDetectedContainers(app);
+    const targets = detected
+        .filter(entry => /^std-/i.test(String(entry?.container || '').trim()))
+        .map(entry => {
+        const container = String(entry?.container || '').trim();
+        const ports = appsBackupExtractPublishedPorts(entry?.ports || '');
+        const port = ports.length ? ports[0] : '';
+        const isDev = /-dev$/i.test(container);
+        const profile = isDev ? 'dev' : 'prod';
+        const modeLabel = `runtime/${profile}`;
+        const hostLabel = entry?.hostId || entry?.host || '';
+        const extra = [hostLabel, port ? `:${port}` : '', modeLabel].filter(Boolean).join(' · ');
+        return {
+            value: container || `${modeLabel}-${port || 'na'}`,
+            container,
+            port,
+            profile,
+            label: container ? `${container}${extra ? ` (${extra})` : ''}` : `Objetivo (${modeLabel})`
+        };
+        });
+    if (!targets.length) {
+        targets.push({
+            value: '__runtime-prod',
+            container: '',
+            port: '',
+            profile: 'prod',
+            label: 'Runtime estándar (prod)'
+        });
+        targets.push({
+            value: '__runtime-dev',
+            container: '',
+            port: '',
+            profile: 'dev',
+            label: 'Runtime estándar (dev)'
+        });
+    }
+    return targets;
+}
+
+function appsBackupResolveSelectedDeployTarget(app, selectedValue = '') {
+    const targets = appsBackupBuildDeployTargets(app);
+    const selected = targets.find(item => item.value === selectedValue);
+    if (selected) return selected;
+    return targets.find(item => item.container && /^std-.*-prod$/i.test(item.container))
+        || targets.find(item => item.container && /^std-.*-dev$/i.test(item.container))
+        || targets[0];
+}
+
+function appsBackupGetDeployErrorHint(code, fallbackMessage = '') {
+    const cleanCode = String(code || '').trim().toLowerCase();
+    if (cleanCode === 'workdir_ambiguous') {
+        return 'Se detectaron múltiples package.json. Define type/workdir en apps-runtime.json para ese repo (sin Dockerfile en el repo).';
+    }
+    if (cleanCode === 'runtime_not_resolved') {
+        return 'No se pudo autodetectar node/python/static. Registra type (y workdir si aplica) en apps-runtime.json.';
+    }
+    if (cleanCode === 'port_allocation_failed') {
+        return 'No hay puertos libres en el rango de reintento. Libera puertos o ajusta el puerto base.';
+    }
+    return fallbackMessage ? String(fallbackMessage) : 'No se pudo completar el deploy.';
+}
+
+function appsBackupParseContainerStatus(status) {
+    const raw = String(status || '');
+    const isRunning = /\bUp\b/i.test(raw);
+    const isExited = /\bExited\b/i.test(raw);
+    const isRestarting = /\bRestarting\b/i.test(raw);
+    return { isRunning, isExited, isRestarting };
+}
+
+function appsBackupExtractPublishedPorts(portsText) {
+    const text = String(portsText || '');
+    if (!text) return [];
+    const matches = text.match(/(\d{1,5})->\d{1,5}\/tcp/g) || [];
+    const ports = matches
+        .map(item => parseInt(item.split('->')[0], 10))
+        .filter(port => Number.isInteger(port) && port > 0 && port <= 65535);
+    return Array.from(new Set(ports));
+}
+
+function appsBackupBuildContainerTestUrls(entry) {
+    const ports = appsBackupExtractPublishedPorts(entry?.ports || '');
+    if (!ports.length) return { direct: [], proxy: [], proxyUnavailableReason: '' };
+    const host = String(entry?.host || '').trim();
+    const currentHost = String(window.location.hostname || '').trim();
+    const hostCandidates = host
+        ? [host]
+        : (currentHost ? [currentHost] : []);
+    const direct = [];
+    hostCandidates.forEach(targetHost => {
+        ports.forEach(port => {
+            direct.push(`http://${targetHost}:${port}`);
+        });
+    });
+    const proxyCfg = APPS_BACKUP_PROXY_DEFAULT;
+    const proxyHost = String(proxyCfg.host || '').trim();
+    const proxyScheme = proxyCfg.scheme === 'https' ? 'https' : 'http';
+    const allowedProxyPorts = Array.isArray(proxyCfg.allowedPorts)
+        ? proxyCfg.allowedPorts.map(value => parseInt(value, 10)).filter(port => Number.isInteger(port) && port > 0 && port <= 65535)
+        : [];
+    const proxy = [];
+    if (proxyHost) {
+        ports.forEach(port => {
+            if (allowedProxyPorts.length && !allowedProxyPorts.includes(port)) {
+                return;
+            }
+            const targetPort = proxyCfg.portMode === 'fixed'
+                ? parseInt(String(proxyCfg.fixedPort || '').trim(), 10)
+                : port;
+            if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
+                return;
+            }
+            proxy.push(`${proxyScheme}://${proxyHost}:${targetPort}`);
+        });
+    }
+    return {
+        direct: Array.from(new Set(direct)),
+        proxy: Array.from(new Set(proxy)),
+        proxyUnavailableReason: (proxyHost && !proxy.length && allowedProxyPorts.length)
+            ? `Proxy externo disponible solo para puerto ${allowedProxyPorts.join(', ')}`
+            : ''
+    };
+}
+
 function appsBackupUpdateFilter(value) {
     appsBackupFilter = String(value || '');
     renderAppsBackupPanel();
@@ -5866,12 +7982,35 @@ function appsBackupOpenDevAccess(appId) {
         showNotification('App respaldo no encontrada', 'error');
         return;
     }
-    const sourceId = appsBackupFindAppIdByRepoUrl(backupApp.repoUrl);
-    if (!sourceId) {
-        showNotification('No hay app vinculada para acceso VS Code', 'warning');
+    const repoUrl = String(backupApp.repoUrl || '').trim();
+    if (!repoUrl) {
+        showNotification('Repo no disponible para acceso VS Code', 'warning');
         return;
     }
-    showAppsDevAccessModal(sourceId, { mode: 'viewer' });
+    const mode = isAdminRole() ? 'admin' : 'viewer';
+    fetch(`${API_BASE}/api/apps-backup/ensure-app`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ backupAppId: appId })
+    })
+        .then(response => response.json())
+        .then(data => {
+            if (!data.success) {
+                throw new Error(data.error || 'No se pudo preparar el acceso');
+            }
+            const virtualAppId = data.appId || data.app?.id;
+            if (!virtualAppId) {
+                throw new Error('App virtual no disponible');
+            }
+            if (data.app) {
+                if (!appsState.apps) appsState.apps = {};
+                appsState.apps[virtualAppId] = { ...(appsState.apps[virtualAppId] || {}), ...data.app };
+            }
+            showAppsDevAccessModal(virtualAppId, { mode });
+        })
+        .catch(error => {
+            showNotification(error.message || 'Error preparando acceso', 'error');
+        });
 }
 
 function appsBackupToggleMenu(appId) {
@@ -5979,35 +8118,181 @@ function appsBackupBuildDeployRows(appId, deployments, machines) {
 
 function appsBackupBuildDeployControls(app) {
     if (!app) return '';
+    const uiState = appsBackupGetDeployUiState(app.id);
     const deploySourceId = appsBackupFindAppIdByRepoUrl(app.repoUrl);
-    const poolOptions = (appsState.testPool || [])
-        .map(vm => `<option value="${vm}">${vm}</option>`)
-        .join('');
-    const normalizedRepo = appsBackupNormalizeRepoUrl(app.repoUrl);
-    const repoLiteral = String(app.repoUrl || '').replace(/'/g, "\\'");
-    const deployLabel = deploySourceId ? 'Desplegar test' : 'Desplegar test (repo directo)';
-    const deployNote = deploySourceId ? '' : '<div class="card-description">Sin app vinculada: se usa repo directo.</div>';
-    if (!(deploySourceId || normalizedRepo)) {
+    const repoUrl = appsBackupNormalizeRepoUrl(app.repoUrl);
+    const deployNote = deploySourceId
+        ? ''
+        : '<div class="card-description">Sin app vinculada, se usa deploy por repo directo.</div>';
+    if (!(deploySourceId || repoUrl)) {
         return `
             <div class="apps-backup-deploy-test">
                 <div class="card-description">No hay repo disponible para desplegar.</div>
             </div>
         `;
     }
+
+    const vmChoices = Array.from(new Set(['random', ...(appsState.testPool || [])]));
+    if (uiState.selectedVm && !vmChoices.includes(uiState.selectedVm)) {
+        vmChoices.push(uiState.selectedVm);
+    }
+    const vmOptions = vmChoices
+        .map(vm => `<option value="${vm}" ${vm === uiState.selectedVm ? 'selected' : ''}>${vm === 'random' ? 'Random (pool)' : vm}</option>`)
+        .join('');
+
+    const refsState = appsBackupRepoRefsCache[app.id] || {};
+    const branches = Array.isArray(refsState.branches) ? refsState.branches : [];
+    const tags = Array.isArray(refsState.tags) ? refsState.tags : [];
+    const commits = Array.isArray(refsState.commits) ? refsState.commits : [];
+    const currentRef = refsState?.current?.branch && refsState.current.branch !== 'HEAD'
+        ? refsState.current.branch
+        : (refsState?.current?.sha || '');
+    const refOptions = [
+        '<option value="">Rama actual del repo</option>',
+        ...branches.map(item => `<option value="${appsEscapeHtml(item.name)}" ${uiState.selectedRef === item.name ? 'selected' : ''}>branch: ${appsEscapeHtml(item.name)} (${appsEscapeHtml(item.sha || '')})</option>`),
+        ...tags.map(item => `<option value="${appsEscapeHtml(item.name)}" ${uiState.selectedRef === item.name ? 'selected' : ''}>tag: ${appsEscapeHtml(item.name)} (${appsEscapeHtml(item.sha || '')})</option>`),
+        ...commits.slice(0, 20).map(item => `<option value="${appsEscapeHtml(item.sha)}" ${uiState.selectedRef === item.sha ? 'selected' : ''}>commit: ${appsEscapeHtml(item.sha)} (${appsEscapeHtml(item.subject || '')})</option>`)
+    ].join('');
+    const hasRefs = branches.length > 0 || tags.length > 0 || commits.length > 0;
+    const refsStatus = uiState.loadingRefs
+        ? 'Cargando refs...'
+        : (uiState.refsError
+            ? `Error refs: ${uiState.refsError}`
+            : (hasRefs ? `Refs listas${currentRef ? ` · actual: ${currentRef}` : ''}` : 'Sin refs detectadas aún'));
+    const canMutate = isAdminRole() && !uiState.loadingRefs && !uiState.busyAction;
+    const canRollback = canMutate && !!uiState.selectedRef;
+    const canDeploy = canMutate;
+    const detectedContainers = appsBackupGetDetectedContainers(app);
+    const containerCount = detectedContainers.length;
+    const deployTargets = appsBackupBuildDeployTargets(app);
+    const activeTarget = appsBackupResolveSelectedDeployTarget(app, uiState.selectedTarget || '');
+    const targetOptions = deployTargets
+        .map(item => `<option value="${appsEscapeHtml(item.value)}" ${item.value === activeTarget.value ? 'selected' : ''}>${appsEscapeHtml(item.label)}</option>`)
+        .join('');
+    const commitsHtml = commits.length
+        ? commits.slice(0, 12).map(item => `
+            <button class="control-btn btn-secondary btn-small" type="button"
+                onclick="appsBackupQuickRollback('${app.id}', '${appsEscapeHtml(item.sha)}')"
+                title="${appsEscapeHtml(item.subject || '')}" ${canMutate ? '' : 'disabled'}>
+                ${appsEscapeHtml(item.sha)} · ${appsEscapeHtml(item.subject || '')}
+            </button>
+        `).join('')
+        : '<span class="card-description">Sin commits recientes.</span>';
+
     return `
         <div class="apps-backup-deploy-test">
-            <div class="apps-backup-deploy-test-row">
-                <select id="apps-backup-deploy-${app.id}">
-                    <option value="random">Random (pool)</option>
-                    ${poolOptions}
-                </select>
-                <button class="control-btn btn-primary btn-small apps-backup-icon-btn icon-tooltip" type="button"
-                    data-label="${appsEscapeHtml(deployLabel)}" title="${appsEscapeHtml(deployLabel)}" aria-label="${appsEscapeHtml(deployLabel)}"
-                    onclick="appsBackupDeployTest('${app.id}', '${deploySourceId}', '${repoLiteral}')">${renderIcon('rocket', 'icon-sm')}</button>
+            <div class="apps-backup-deploy-status-row">
+                <span class="apps-backup-status-chip">${appsEscapeHtml(refsStatus)}</span>
+                <span class="apps-backup-status-chip">Contenedores detectados: ${containerCount}</span>
             </div>
+            <div class="card-description">
+                Este deploy usa contenedores estándar. El repo no necesita Dockerfile/compose.
+            </div>
+            <div class="card-description">
+                Se mostrarán ambos enlaces: <strong>Directo</strong> (host real) y <strong>Proxy</strong> (enrutado por ${appsEscapeHtml(APPS_BACKUP_PROXY_DEFAULT.host)}). El proxy externo está habilitado solo para puerto 3000.
+            </div>
+            <div class="apps-backup-deploy-test-row">
+                <select id="apps-backup-deploy-${app.id}" onchange="appsBackupOnVmSelectionChange('${app.id}', '${appsEscapeHtml(repoUrl)}')">
+                    ${vmOptions}
+                </select>
+                <select id="apps-backup-target-${app.id}" onchange="appsBackupOnTargetSelectionChange('${app.id}')">
+                    ${targetOptions}
+                </select>
+                <select id="apps-backup-ref-${app.id}" onchange="appsBackupOnRefSelectionChange('${app.id}')">
+                    ${refOptions}
+                </select>
+                <button class="control-btn btn-secondary btn-small" type="button"
+                    onclick="appsBackupLoadRepoRefs('${app.id}', '${appsEscapeHtml(repoUrl)}')" ${uiState.loadingRefs ? 'disabled' : ''}>
+                    ${uiState.loadingRefs ? 'Actualizando...' : 'Actualizar refs'}
+                </button>
+                <button class="control-btn btn-primary btn-small" type="button"
+                    onclick="appsBackupDeployTest('${app.id}', '${deploySourceId}', '${appsEscapeHtml(repoUrl)}')" ${canDeploy ? '' : 'disabled'}>
+                    ${uiState.busyAction === 'deploy' ? 'Desplegando...' : 'Deploy'}
+                </button>
+                <button class="control-btn btn-warning btn-small" type="button"
+                    onclick="appsBackupRollbackSelected('${app.id}', '${appsEscapeHtml(repoUrl)}')" ${canRollback ? '' : 'disabled'}>
+                    ${uiState.busyAction === 'rollback' ? 'Aplicando...' : 'Rollback'}
+                </button>
+            </div>
+            <div class="card-description">
+                Objetivo seleccionado: <strong>${appsEscapeHtml(activeTarget.container || activeTarget.label)}</strong> (perfil ${appsEscapeHtml(activeTarget.profile)}).
+            </div>
+            ${uiState.deployErrorHint ? `<div class="card-description" style="color: var(--warning-color);">${appsEscapeHtml(uiState.deployErrorHint)}</div>` : ''}
+            <div class="apps-backup-commit-list">${commitsHtml}</div>
             ${deployNote}
         </div>
     `;
+}
+
+function appsBackupGetDetectedContainers(app) {
+    const appKey = appsBackupNormalizeRepoKey(app?.repoUrl || '');
+    const repoName = appsBackupRepoNameFromUrl(app?.repoUrl || '');
+    const matches = (appsBackupContainers || []).filter(entry => {
+        const entryKey = appsBackupNormalizeRepoKey(entry.repoUrl || '');
+        const containerName = String(entry.container || '').toLowerCase();
+        const byRepoUrl = appKey && entryKey && appKey === entryKey;
+        const byContainerName = repoName && containerName.includes(repoName);
+        return byRepoUrl || byContainerName;
+    });
+    return matches.sort((a, b) => {
+        const aName = String(a.container || '').toLowerCase();
+        const bName = String(b.container || '').toLowerCase();
+        const aStd = aName.startsWith('std-') ? 1 : 0;
+        const bStd = bName.startsWith('std-') ? 1 : 0;
+        if (aStd !== bStd) return bStd - aStd;
+        const aUp = /\bUp\b/i.test(String(a.status || '')) ? 1 : 0;
+        const bUp = /\bUp\b/i.test(String(b.status || '')) ? 1 : 0;
+        if (aUp !== bUp) return bUp - aUp;
+        return aName.localeCompare(bName);
+    });
+}
+
+function appsBackupBuildContainersPanel(app) {
+    const containers = appsBackupGetDetectedContainers(app);
+    const uiState = appsBackupGetDeployUiState(app.id);
+    if (!containers.length) {
+        return '<div class="card-description">No hay contenedores detectados para este repo.</div>';
+    }
+    const canMutate = isAdminRole() && !uiState.busyAction;
+    const rows = containers.map(item => {
+        const status = appsBackupParseContainerStatus(item.status);
+        const testUrls = appsBackupBuildContainerTestUrls(item);
+        const directUrls = Array.isArray(testUrls.direct) ? testUrls.direct : [];
+        const proxyUrls = Array.isArray(testUrls.proxy) ? testUrls.proxy : [];
+        const proxyUnavailableReason = String(testUrls.proxyUnavailableReason || '');
+        const testUrlsHtml = (directUrls.length || proxyUrls.length)
+            ? `
+                <div class="apps-backup-test-urls">
+                    ${directUrls.map(url => `<a href="${appsEscapeHtml(url)}" target="_blank" rel="noopener" class="is-direct">Directo: ${appsEscapeHtml(url)}</a>`).join('')}
+                    ${proxyUrls.map(url => `<a href="${appsEscapeHtml(url)}" target="_blank" rel="noopener" class="is-proxy">Proxy: ${appsEscapeHtml(url)}</a>`).join('')}
+                    ${proxyUnavailableReason ? `<span class="apps-backup-test-url-empty">${appsEscapeHtml(proxyUnavailableReason)}</span>` : ''}
+                </div>
+            `
+            : '<span class="apps-backup-test-url-empty">Sin puerto publicado para URL de prueba.</span>';
+        const isBusyContainer = uiState.busyAction === `container:${item.id}`;
+        const disableAll = !canMutate || isBusyContainer;
+        return `
+        <div class="apps-backup-container-row ${status.isRunning ? 'is-running' : ''}">
+            <div class="apps-backup-container-info">
+                <strong>${appsEscapeHtml(item.container || item.id)}</strong>
+                <span>${appsEscapeHtml(item.hostId || item.host || '')}</span>
+                <span>${appsEscapeHtml(item.status || '')}</span>
+                ${testUrlsHtml}
+            </div>
+            <div class="apps-backup-container-actions">
+                <button class="control-btn btn-secondary btn-small" type="button"
+                    onclick="appsBackupContainerControl('${item.id}', 'start')" ${(!status.isRunning && !disableAll) ? '' : 'disabled'}>Start</button>
+                <button class="control-btn btn-secondary btn-small" type="button"
+                    onclick="appsBackupContainerControl('${item.id}', 'stop')" ${(status.isRunning && !disableAll) ? '' : 'disabled'}>Stop</button>
+                <button class="control-btn btn-secondary btn-small" type="button"
+                    onclick="appsBackupContainerControl('${item.id}', 'restart')" ${(status.isRunning && !disableAll) ? '' : 'disabled'}>Restart</button>
+                <button class="control-btn btn-secondary btn-small" type="button"
+                    onclick="appsBackupContainerLogs('${item.id}')" ${isBusyContainer ? 'disabled' : ''}>Logs</button>
+            </div>
+        </div>
+    `;
+    }).join('');
+    return `<div class="apps-backup-container-grid">${rows}</div>`;
 }
 
 function appsBackupRenderDeployModal(appId) {
@@ -6047,6 +8332,10 @@ function appsBackupRenderDeployModal(appId) {
             <div class="apps-backup-deploy-modal">
                 ${appsBackupBuildDeployControls(app)}
                 <div class="apps-backup-deployments">
+                    <div class="detail-section-title">Contenedores detectados</div>
+                    ${appsBackupBuildContainersPanel(app)}
+                </div>
+                <div class="apps-backup-deployments">
                     <div class="apps-backup-deployments-grid">
                         ${rows}
                     </div>
@@ -6057,10 +8346,17 @@ function appsBackupRenderDeployModal(appId) {
 }
 
 function appsBackupOpenDeployModal(appId) {
+    const uiState = appsBackupGetDeployUiState(appId);
+    if (!uiState.selectedVm) {
+        appsBackupSetDeployUiState(appId, { selectedVm: 'random' }, false);
+    }
     appsBackupRenderDeployModal(appId);
     const modal = document.getElementById('appsBackupDeployModal');
     if (modal) {
         modal.classList.add('active');
+    }
+    if (!appsBackupRepoRefsCache[appId]) {
+        appsBackupLoadRepoRefs(appId).catch(() => {});
     }
 }
 
@@ -6074,6 +8370,131 @@ function closeAppsBackupDeployModal(event) {
     }
 }
 
+function appsBackupOnVmSelectionChange(appId, repoUrl = '') {
+    const vmSelect = document.getElementById(`apps-backup-deploy-${appId}`);
+    const vmName = vmSelect ? vmSelect.value : 'random';
+    appsBackupSetDeployUiState(appId, { selectedVm: vmName }, false);
+    appsBackupLoadRepoRefs(appId, repoUrl).catch(() => {});
+}
+
+function appsBackupOnRefSelectionChange(appId) {
+    const refSelect = document.getElementById(`apps-backup-ref-${appId}`);
+    const ref = refSelect ? refSelect.value.trim() : '';
+    appsBackupSetDeployUiState(appId, { selectedRef: ref }, true);
+}
+
+function appsBackupOnTargetSelectionChange(appId) {
+    const targetSelect = document.getElementById(`apps-backup-target-${appId}`);
+    const target = targetSelect ? targetSelect.value : '';
+    appsBackupSetDeployUiState(appId, { selectedTarget: target }, true);
+}
+
+async function appsBackupLoadRepoRefs(appId, repoUrl = '') {
+    const uiState = appsBackupGetDeployUiState(appId);
+    const vmSelect = document.getElementById(`apps-backup-deploy-${appId}`);
+    const vmName = vmSelect ? vmSelect.value : (uiState.selectedVm || '');
+    const fallbackRepo = repoUrl || (appsBackupState.apps?.[appId]?.repoUrl || '');
+    const normalizedRepo = appsBackupNormalizeRepoUrl(fallbackRepo);
+    if (!normalizedRepo) {
+        showNotification('Repo no disponible', 'warning');
+        return;
+    }
+    appsBackupSetDeployUiState(appId, {
+        loadingRefs: true,
+        refsError: '',
+        selectedVm: vmName || 'random'
+    }, true);
+    try {
+        const payload = { repoUrl: normalizedRepo };
+        if (vmName && vmName !== 'random') payload.vmName = vmName;
+        const response = await fetch(`${API_BASE}/api/apps-backup/repo-refs`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        const data = await response.json();
+        if (!data.success) throw new Error(data.error || 'No se pudieron cargar refs');
+        const refs = data.result?.refs || {};
+        const refsValues = new Set([
+            ...((refs.branches || []).map(item => item.name)),
+            ...((refs.tags || []).map(item => item.name)),
+            ...((refs.commits || []).map(item => item.sha))
+        ].filter(Boolean));
+        const current = refs?.current || {};
+        const preferredCurrentRef = current.branch && current.branch !== 'HEAD'
+            ? current.branch
+            : (current.sha || '');
+        const selectedRef = refsValues.has(uiState.selectedRef)
+            ? uiState.selectedRef
+            : (refsValues.has(preferredCurrentRef) ? preferredCurrentRef : '');
+        appsBackupRepoRefsCache[appId] = {
+            vmName: data.result?.vmName || (vmName !== 'random' ? vmName : ''),
+            ...refs
+        };
+        appsBackupSetDeployUiState(appId, {
+            loadingRefs: false,
+            selectedRef: selectedRef || ''
+        }, true);
+        showNotification('Refs actualizadas', 'success');
+    } catch (error) {
+        appsBackupSetDeployUiState(appId, {
+            loadingRefs: false,
+            refsError: error.message || 'Error'
+        }, true);
+        showNotification(error.message, 'error');
+    }
+}
+
+async function appsBackupContainerControl(appId, action) {
+    if (!isAdminRole()) {
+        showNotification('Solo admin puede gestionar contenedores', 'warning');
+        return;
+    }
+    const modal = document.getElementById('appsBackupDeployModal');
+    const modalAppId = modal && modal.dataset.appId ? modal.dataset.appId : '';
+    if (!modalAppId) {
+        showNotification('App no seleccionada', 'warning');
+        return;
+    }
+    appsBackupSetDeployUiState(modalAppId, { busyAction: `container:${appId}` }, true);
+    try {
+        const response = await fetch(`${API_BASE}/api/apps/docker/control`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ appId, action })
+        });
+        const data = await response.json();
+        if (!data.success) throw new Error(data.error || `Error en ${action}`);
+        showNotification(`Contenedor ${action}: OK`, 'success');
+        await fetchAppsBackupMachines();
+        if (modal && modal.dataset.appId) {
+            appsBackupRenderDeployModal(modal.dataset.appId);
+        }
+    } catch (error) {
+        showNotification(error.message, 'error');
+    } finally {
+        if (modalAppId) {
+            appsBackupSetDeployUiState(modalAppId, { busyAction: '' }, true);
+        }
+    }
+}
+
+async function appsBackupContainerLogs(appId) {
+    try {
+        const response = await fetch(`${API_BASE}/api/apps/docker/logs`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ appId, tail: 120 })
+        });
+        const data = await response.json();
+        if (!data.success) throw new Error(data.error || 'Error obteniendo logs');
+        const app = appsBackupContainers.find(item => item.id === appId);
+        showAppsLogsModal(`Logs - ${app?.container || appId}`, data.logs || '');
+    } catch (error) {
+        showNotification(error.message, 'error');
+    }
+}
+
 async function fetchAppsBackupMachines() {
     appsBackupContainers = [];
     try {
@@ -6083,7 +8504,7 @@ async function fetchAppsBackupMachines() {
             body: JSON.stringify({})
         });
         const data = await response.json();
-        if (data.success) {
+        if (Array.isArray(data.apps)) {
             appsBackupContainers = data.apps || [];
         }
     } catch (error) {
@@ -6185,15 +8606,16 @@ function renderAppsBackupPanel() {
         const cardClass = diagnostics.dangerCount > 0
             ? 'is-danger'
             : ((diagnostics.warningCount > 0 || !diagnostics.hasContainers || !diagnostics.hasDeployments) ? 'is-warning' : '');
-        const devAccessLabel = deploySourceId
-            ? 'Acceso VS Code'
-            : 'Acceso VS Code (sin app vinculada)';
+        const canDevAccess = !!repoUrl;
+        const devAccessLabel = canDevAccess
+            ? (deploySourceId ? 'Acceso VS Code' : 'Acceso VS Code (repo directo)')
+            : 'Acceso VS Code (repo no disponible)';
         const menuOpen = !!appsBackupMenuOpen[app.id];
         const html = `
             <div class="apps-backup-card ${cardClass}">
                 <div class="apps-backup-card-header">
-                    <div>
-                        <div class="apps-backup-title">${appsEscapeHtml(app.name || 'Sin nombre')}</div>
+                    <div class="apps-backup-header-main">
+                        <div class="apps-backup-title" title="${appsEscapeHtml(app.name || 'Sin nombre')}" aria-label="${appsEscapeHtml(app.name || 'Sin nombre')}">${appsEscapeHtml(app.name || 'Sin nombre')}</div>
                         <div class="apps-backup-meta">
                             ${metaIcons}
                         </div>
@@ -6202,7 +8624,7 @@ function renderAppsBackupPanel() {
                         <button class="control-btn btn-secondary btn-small apps-backup-icon-btn icon-tooltip apps-backup-config-btn" type="button" data-label="Configuración" title="Configuración" aria-label="Configuración" onclick="appsBackupToggleMenu('${app.id}')">${renderIcon('settings', 'icon-sm')}</button>
                         <div class="apps-backup-menu ${menuOpen ? 'active' : ''}">
                             <button class="apps-backup-menu-item" type="button" onclick="appsBackupMenuAction('deploy', '${app.id}')">Despliegues</button>
-                            <button class="apps-backup-menu-item icon-only icon-tooltip" type="button" data-label="${appsEscapeHtml(devAccessLabel)}" title="${appsEscapeHtml(devAccessLabel)}" aria-label="${appsEscapeHtml(devAccessLabel)}" ${deploySourceId ? '' : 'disabled'} onclick="appsBackupMenuAction('dev', '${app.id}')">${renderIcon('vscode', 'icon-sm')}</button>
+                            <button class="apps-backup-menu-item icon-only icon-tooltip" type="button" data-label="${appsEscapeHtml(devAccessLabel)}" title="${appsEscapeHtml(devAccessLabel)}" aria-label="${appsEscapeHtml(devAccessLabel)}" ${canDevAccess ? '' : 'disabled'} onclick="appsBackupMenuAction('dev', '${app.id}')">${renderIcon('vscode', 'icon-sm')}</button>
                             <button class="apps-backup-menu-item" type="button" onclick="appsBackupMenuAction('edit', '${app.id}')">Editar</button>
                             <button class="apps-backup-menu-item is-danger" type="button" onclick="appsBackupMenuAction('delete', '${app.id}')">Eliminar</button>
                         </div>
@@ -6383,7 +8805,7 @@ async function appsBackupSetDeployment(appId, vmName, env) {
 
 async function loadAppsBackupData() {
     try {
-        showLoadingOverlay('Cargando Apps respaldo...');
+        showLoadingOverlay('Cargando Apps(Desarrollador)...');
         await fetchAppsBackupState();
         await fetchAppsState();
         await fetchAppsBackupMachines();
@@ -6392,7 +8814,7 @@ async function loadAppsBackupData() {
     } catch (error) {
         const content = document.getElementById('appsBackupContent');
         if (content) {
-            content.innerHTML = `<div class="card-description" style="color: var(--error-color);">Error cargando Apps respaldo: ${error.message}</div>`;
+            content.innerHTML = `<div class="card-description" style="color: var(--error-color);">Error cargando Apps(Desarrollador): ${error.message}</div>`;
         }
     } finally {
         hideLoadingOverlay();
@@ -6422,7 +8844,7 @@ async function appsDeployTestRequest(appId, vmName) {
     return data.result;
 }
 
-async function appsBackupDeployTestRequest(backupAppId, sourceAppId, repoUrl, vmName) {
+async function appsBackupDeployTestRequest(backupAppId, sourceAppId, repoUrl, vmName, ref = '', options = {}) {
     if (!appsState.testPool || appsState.testPool.length === 0) {
         await fetchAppsState();
     }
@@ -6439,6 +8861,21 @@ async function appsBackupDeployTestRequest(backupAppId, sourceAppId, repoUrl, vm
     if (vmName && vmName !== 'random') {
         payload.vmName = vmName;
     }
+    if (ref) {
+        payload.ref = ref;
+    }
+    if (options.profile) {
+        payload.profile = options.profile;
+    }
+    if (options.targetContainer) {
+        payload.targetContainer = options.targetContainer;
+    }
+    if (options.targetPort) {
+        payload.targetPort = options.targetPort;
+    }
+    if (backupAppId) {
+        payload.backupAppId = backupAppId;
+    }
     const endpoint = useRepo ? '/api/apps-backup/deploy-test' : '/api/apps/deploy-test';
     const response = await fetch(`${API_BASE}${endpoint}`, {
         method: 'POST',
@@ -6447,14 +8884,21 @@ async function appsBackupDeployTestRequest(backupAppId, sourceAppId, repoUrl, vm
     });
     const data = await response.json();
     if (!data.success) {
-        throw new Error(data.error || 'Error en despliegue');
+        const err = new Error(data.message || data.error || 'Error en despliegue');
+        err.code = data.code || '';
+        throw err;
     }
     return data.result;
 }
 
 async function appsBackupDeployTest(backupAppId, sourceAppId, repoUrl = '') {
     const select = document.getElementById(`apps-backup-deploy-${backupAppId}`);
+    const refSelect = document.getElementById(`apps-backup-ref-${backupAppId}`);
+    const targetSelect = document.getElementById(`apps-backup-target-${backupAppId}`);
     const vmName = select ? select.value : '';
+    const ref = refSelect ? refSelect.value.trim() : '';
+    const app = appsBackupState.apps?.[backupAppId] || null;
+    const target = appsBackupResolveSelectedDeployTarget(app, targetSelect ? targetSelect.value : '');
     if (!isAdminRole()) {
         requestApproval('deploy_test', {
             source: 'apps_backup',
@@ -6462,16 +8906,117 @@ async function appsBackupDeployTest(backupAppId, sourceAppId, repoUrl = '') {
             sourceAppId: sourceAppId || '',
             backupAppId,
             repoUrl: repoUrl || '',
-            vmName: vmName && vmName !== 'random' ? vmName : ''
+            vmName: vmName && vmName !== 'random' ? vmName : '',
+            ref,
+            profile: target.profile,
+            targetContainer: target.container,
+            targetPort: target.port
         });
         return;
     }
     try {
-        const result = await appsBackupDeployTestRequest(backupAppId, sourceAppId, repoUrl, vmName);
-        showNotification(`Despliegue test en ${result.vmName}: ${result.output || 'OK'}`, 'success');
+        appsBackupSetDeployUiState(backupAppId, {
+            busyAction: 'deploy',
+            selectedVm: vmName || 'random',
+            selectedRef: ref,
+            selectedTarget: target.value,
+            deployErrorCode: '',
+            deployErrorHint: ''
+        }, true);
+        const result = await appsBackupDeployTestRequest(backupAppId, sourceAppId, repoUrl, vmName, ref, {
+            profile: target.profile,
+            targetContainer: target.container,
+            targetPort: target.port
+        });
+        const versionInfo = [result.branch, result.sha].filter(Boolean).join(' @ ');
+        showNotification(`Deploy en ${result.vmName}${versionInfo ? ` (${versionInfo})` : ''}: ${result.output || 'OK'}`, 'success');
+        await fetchAppsBackupMachines();
+        appsBackupRenderDeployModal(backupAppId);
     } catch (error) {
-        showNotification(error.message, 'error');
+        const hint = appsBackupGetDeployErrorHint(error.code, error.message);
+        appsBackupSetDeployUiState(backupAppId, {
+            deployErrorCode: String(error.code || '').trim(),
+            deployErrorHint: hint
+        }, true);
+        showNotification(hint, 'error');
+    } finally {
+        appsBackupSetDeployUiState(backupAppId, { busyAction: '' }, true);
     }
+}
+
+async function appsBackupRollbackSelected(appId, repoUrl = '') {
+    if (!isAdminRole()) {
+        showNotification('Solo admin puede ejecutar rollback', 'warning');
+        return;
+    }
+    const refSelect = document.getElementById(`apps-backup-ref-${appId}`);
+    const vmSelect = document.getElementById(`apps-backup-deploy-${appId}`);
+    const targetSelect = document.getElementById(`apps-backup-target-${appId}`);
+    const ref = refSelect ? refSelect.value.trim() : '';
+    const vmName = vmSelect ? vmSelect.value : '';
+    const app = appsBackupState.apps?.[appId] || null;
+    const target = appsBackupResolveSelectedDeployTarget(app, targetSelect ? targetSelect.value : '');
+    const fallbackRepo = repoUrl || (appsBackupState.apps?.[appId]?.repoUrl || '');
+    const normalizedRepo = appsBackupNormalizeRepoUrl(fallbackRepo);
+    if (!normalizedRepo || !ref) {
+        showNotification('Selecciona una versión para rollback', 'warning');
+        return;
+    }
+    if (!confirm(`¿Rollback a "${ref}"?`)) {
+        return;
+    }
+    try {
+        appsBackupSetDeployUiState(appId, {
+            busyAction: 'rollback',
+            selectedVm: vmName || 'random',
+            selectedRef: ref,
+            selectedTarget: target.value,
+            deployErrorCode: '',
+            deployErrorHint: ''
+        }, true);
+        const payload = {
+            repoUrl: normalizedRepo,
+            ref,
+            profile: target.profile,
+            targetContainer: target.container,
+            targetPort: target.port,
+            backupAppId: appId
+        };
+        if (vmName && vmName !== 'random') payload.vmName = vmName;
+        const response = await fetch(`${API_BASE}/api/apps-backup/rollback`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        const data = await response.json();
+        if (!data.success) {
+            const rollbackError = new Error(data.message || data.error || 'Rollback falló');
+            rollbackError.code = data.code || '';
+            throw rollbackError;
+        }
+        const result = data.result || {};
+        showNotification(`Rollback aplicado en ${result.vmName} @ ${result.sha || ref}`, 'success');
+        await fetchAppsBackupMachines();
+        appsBackupRenderDeployModal(appId);
+    } catch (error) {
+        const hint = appsBackupGetDeployErrorHint(error.code, error.message);
+        appsBackupSetDeployUiState(appId, {
+            deployErrorCode: String(error.code || '').trim(),
+            deployErrorHint: hint
+        }, true);
+        showNotification(hint, 'error');
+    } finally {
+        appsBackupSetDeployUiState(appId, { busyAction: '' }, true);
+    }
+}
+
+async function appsBackupQuickRollback(appId, sha) {
+    const refSelect = document.getElementById(`apps-backup-ref-${appId}`);
+    if (refSelect) {
+        refSelect.value = sha;
+    }
+    appsBackupSetDeployUiState(appId, { selectedRef: sha }, false);
+    await appsBackupRollbackSelected(appId, appsBackupState.apps?.[appId]?.repoUrl || '');
 }
 
 function appsAppendOutput(message, type = 'info') {
@@ -6518,7 +9063,7 @@ async function fetchAppsContainers() {
 
 async function loadAppsData() {
     try {
-        showLoadingOverlay('Cargando Apps...');
+        showLoadingOverlay('Cargando Apps(Admin)...');
         await fetchAppsState();
         await fetchAppsContainers();
         await fetchAppsDevBranches();
@@ -6526,7 +9071,7 @@ async function loadAppsData() {
     } catch (error) {
         const content = document.getElementById('appsContent');
         if (content) {
-            content.innerHTML = `<div class="card-description" style="color: var(--error-color);">Error cargando Apps: ${error.message}</div>`;
+            content.innerHTML = `<div class="card-description" style="color: var(--error-color);">Error cargando Apps(Admin): ${error.message}</div>`;
         }
     } finally {
         hideLoadingOverlay();
@@ -6661,28 +9206,6 @@ function closeAppsLogsModal(event) {
     const modal = document.getElementById('appsLogsModal');
     if (modal) {
         modal.classList.remove('active');
-    }
-}
-
-async function appsDockerExec(appId) {
-    try {
-        const input = document.getElementById(`apps-exec-${appId}`);
-        const command = input ? input.value.trim() : '';
-        if (!command) {
-            showNotification('Ingresa un comando', 'warning');
-            return;
-        }
-        const response = await fetch(`${API_BASE}/api/apps/docker/exec`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ appId, command })
-        });
-        const data = await response.json();
-        if (!data.success) throw new Error(data.error || 'Error exec');
-        appsAppendOutput(data.output || '', 'info');
-    } catch (error) {
-        appsAppendOutput(error.message, 'error');
-        showNotification(error.message, 'error');
     }
 }
 
@@ -7146,7 +9669,7 @@ function appsRequestDevAccess() {
     const result = document.getElementById('appsDevAccessResult');
     if (result) {
         const target = appId ? `para ${appsEscapeHtml(appId)}` : 'para esta app';
-        result.innerHTML = `<div class="card-description">Solicitud enviada ${target}. El administrador debe crear el acceso desde Apps.</div>`;
+        result.innerHTML = `<div class="card-description">Solicitud enviada ${target}. El administrador debe crear el acceso desde Apps(Admin).</div>`;
     }
 }
 
@@ -7308,22 +9831,41 @@ function appsOpenDevAccessAlt() {
 }
 
 async function appsRestoreDevAccessSession(appId) {
-    const stored = appsGetDevAccessSession(appId);
+    let stored = appsGetDevAccessSession(appId);
     const result = document.getElementById('appsDevAccessResult');
-    if (!stored) {
-        if (appsIsDevAccessViewer()) {
-            appsRenderDevAccessViewerEmpty('No hay acceso activo.');
+    const fetchActiveForApp = async () => {
+        const response = await fetch(`${API_BASE}/api/apps-backup/dev-access-active?appId=${encodeURIComponent(appId)}`);
+        const data = await response.json();
+        if (!data.success || !data.active || !data.session) {
+            return null;
         }
-        return;
-    }
-    if (stored.expiresAt && Date.now() >= stored.expiresAt) {
+        return {
+            id: data.session.id || '',
+            url: data.session.url || '',
+            urlAlt: data.session.urlLocal || '',
+            password: data.session.password || '',
+            expiresAt: data.session.expiresAt || null
+        };
+    };
+    if (!stored || (stored.expiresAt && Date.now() >= stored.expiresAt)) {
         appsClearDevAccessSession(appId);
-        if (appsIsDevAccessViewer()) {
-            appsRenderDevAccessViewerEmpty('El acceso anterior expiró.');
-        } else if (result) {
-            result.innerHTML = '<div class="card-description">El acceso anterior expiró.</div>';
+        try {
+            const active = await fetchActiveForApp();
+            if (active) {
+                appsSaveDevAccessSession(appId, active);
+                stored = active;
+            }
+        } catch (error) {
+            // noop
         }
-        return;
+        if (!stored) {
+            if (appsIsDevAccessViewer()) {
+                appsRenderDevAccessViewerEmpty('No hay acceso activo.');
+            } else if (result) {
+                result.innerHTML = '<div class="card-description">No hay acceso activo.</div>';
+            }
+            return;
+        }
     }
     if (result) {
         result.innerHTML = '<div class="card-description">Recuperando acceso activo...</div>';
@@ -7334,7 +9876,16 @@ async function appsRestoreDevAccessSession(appId) {
         const data = await response.json();
         if (!data.success || !data.active) {
             appsClearDevAccessSession(appId);
-            if (appsIsDevAccessViewer()) {
+            let restored = null;
+            try {
+                restored = await fetchActiveForApp();
+            } catch (error) {
+                restored = null;
+            }
+            if (restored) {
+                appsSaveDevAccessSession(appId, restored);
+                appsRenderDevAccessResult(restored);
+            } else if (appsIsDevAccessViewer()) {
                 appsRenderDevAccessViewerEmpty('El acceso ya no está activo.');
             } else if (result) {
                 result.innerHTML = '<div class="card-description">El acceso ya no está activo.</div>';
@@ -7606,12 +10157,33 @@ function renderAppsPanel() {
 
     const vms = getAllVmsList();
     const poolOptions = pool.map(vm => `<option value="${vm}">${vm}</option>`).join('');
+    const onlinePool = vms.filter(vm => pool.includes(vm.name) && vm.status === 'online').length;
     content.innerHTML = `
         <div class="apps-header">
-            <h2>${renderIcon('box', 'icon-sm')} Apps</h2>
+            <h2>${renderIcon('box', 'icon-sm')} Apps(Admin)</h2>
             <div class="apps-header-actions">
                 <button class="control-btn btn-primary" onclick="loadAppsData()">Actualizar</button>
                 <button class="control-btn btn-secondary" onclick="appsCreateCategory()">+ Categoría</button>
+            </div>
+        </div>
+
+        <div class="apps-section apps-pool-section">
+            <div class="apps-pool-head">
+                <div class="apps-section-title">Pool de test</div>
+                <div class="apps-pool-summary">
+                    <span class="apps-pool-chip">Seleccionadas: ${pool.length}</span>
+                    <span class="apps-pool-chip is-online">Online: ${onlinePool}</span>
+                    <span class="apps-pool-chip">Total VMs: ${vms.length}</span>
+                </div>
+            </div>
+            <div class="apps-pool">
+                ${vms.length ? vms.map(vm => `
+                    <div class="apps-pool-item ${pool.includes(vm.name) ? 'is-selected' : ''}">
+                        <button class="apps-star ${pool.includes(vm.name) ? 'active' : ''}" onclick="appsToggleTestPool('${vm.name}')">${renderIcon('star', 'icon-sm')}</button>
+                        <span class="apps-pool-name">${vm.name}</span>
+                        <span class="badge ${vm.status === 'online' ? 'badge-success' : 'badge-warning'}">${vm.status}</span>
+                    </div>
+                `).join('') : '<div class="card-description">No hay VMs</div>'}
             </div>
         </div>
 
@@ -7633,19 +10205,6 @@ function renderAppsPanel() {
             <div class="apps-section-title">Sin categoría</div>
             <div class="apps-grid">
                 ${uncategorizedApps.length ? uncategorizedApps.map(app => renderAppCard(app, poolOptions, categories)).join('') : '<div class="card-description">Sin apps</div>'}
-            </div>
-        </div>
-
-        <div class="apps-section">
-            <div class="apps-section-title">Pool de test</div>
-            <div class="apps-pool">
-                ${vms.length ? vms.map(vm => `
-                    <div class="apps-pool-item">
-                        <button class="apps-star ${pool.includes(vm.name) ? 'active' : ''}" onclick="appsToggleTestPool('${vm.name}')">${renderIcon('star', 'icon-sm')}</button>
-                        <span>${vm.name}</span>
-                        <span class="badge ${vm.status === 'online' ? 'badge-success' : 'badge-warning'}">${vm.status}</span>
-                    </div>
-                `).join('') : '<div class="card-description">No hay VMs</div>'}
             </div>
         </div>
 
@@ -7680,17 +10239,13 @@ function renderAppCard(app, poolOptions, categories) {
             </div>
             <div class="apps-card-meta">Estado: ${app.status || 'N/A'}</div>
             <div class="apps-card-actions">
-                <button class="control-btn btn-success" onclick="appsDockerControl('${app.id}', 'start')">Iniciar</button>
-                <button class="control-btn btn-danger" onclick="appsDockerControl('${app.id}', 'stop')">Detener</button>
-                <button class="control-btn btn-warning" onclick="appsDockerControl('${app.id}', 'restart')">Restart</button>
-                <button class="control-btn btn-secondary" onclick="appsDockerLogs('${app.id}')">Logs</button>
-                <button class="control-btn btn-secondary" onclick="appsDockerExec('${app.id}')">Exec</button>
-                <button class="control-btn btn-info" onclick="showAppsDevAccessModal('${app.id}')">Acceso dev</button>
+                <button class="control-btn btn-success apps-action-btn icon-tooltip" data-label="Iniciar" title="Iniciar" aria-label="Iniciar" onclick="appsDockerControl('${app.id}', 'start')">${renderIcon('play', 'icon-sm')}</button>
+                <button class="control-btn btn-warning apps-action-btn icon-tooltip" data-label="Reiniciar" title="Reiniciar" aria-label="Reiniciar" onclick="appsDockerControl('${app.id}', 'restart')">${renderIcon('refresh', 'icon-sm')}</button>
+                <button class="control-btn btn-danger apps-action-btn icon-tooltip" data-label="Detener" title="Detener" aria-label="Detener" onclick="appsDockerControl('${app.id}', 'stop')">${renderIcon('power', 'icon-sm')}</button>
+                <button class="control-btn btn-secondary apps-action-btn icon-tooltip" data-label="Logs" title="Logs" aria-label="Logs" onclick="appsDockerLogs('${app.id}')">${renderIcon('list', 'icon-sm')}</button>
+                <button class="control-btn btn-info apps-action-btn icon-tooltip" data-label="Acceso dev" title="Acceso dev" aria-label="Acceso dev" onclick="showAppsDevAccessModal('${app.id}')">${renderIcon('vscode', 'icon-sm')}</button>
             </div>
             <div class="apps-card-inputs">
-                <label>Exec:
-                    <input id="apps-exec-${app.id}" type="text" value="ls /">
-                </label>
                 <label>Categoría:
                     <select onchange="appsAssignCategory('${app.id}', this.value)">
                         <option value="">Sin categoría</option>
@@ -7703,7 +10258,7 @@ function renderAppCard(app, poolOptions, categories) {
                     <option value="random">Random (pool)</option>
                     ${poolOptions}
                 </select>
-                <button class="control-btn btn-primary" onclick="appsDeployTest('${app.id}')">Desplegar test</button>
+                <button class="control-btn btn-primary apps-action-btn icon-tooltip" data-label="Desplegar" title="Desplegar" aria-label="Desplegar" onclick="appsDeployTest('${app.id}')">${renderIcon('rocket', 'icon-sm')}</button>
             </div>
         </div>
     `;
